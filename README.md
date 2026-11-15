@@ -17,7 +17,7 @@ reflection JSON is repaired.
 ## Install
 
 ```
-cargo install --locked --git https://github.com/argon-chat/redslangc redslangc
+cargo install --locked redslangc
 ```
 
 or download a binary from the [releases](https://github.com/argon-chat/redslangc/releases)

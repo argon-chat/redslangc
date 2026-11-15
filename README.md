@@ -21,7 +21,7 @@ cargo install --locked redslangc
 ```
 
 or download a binary from the [releases](https://github.com/argon-chat/redslangc/releases)
-(Windows x86_64, Linux x86_64, macOS arm64). The binaries are self-contained.
+(Windows x86_64, Linux x86_64, macOS arm64 and x86_64). The binaries are self-contained.
 
 Building needs a C++17 compiler for the small shim between Rust and Slang's C++ API. The first
 build downloads a prebuilt static Slang (see [Slang](#slang)).
@@ -37,7 +37,19 @@ redslangc -t wgsl --module glow < effects/glow.slang
 
 # files instead of JSON: build/glow.hlsl, build/glow.wgsl, build/glow.metal
 redslangc effects/glow.slang -t hlsl -t wgsl -t metal --out-dir build --reflection build/glow.json
+
+# `import sk;` and `#include "shared/consts.h"` answered by these files, no search path needed
+redslangc effects/glow.slang --import sk=engine/prelude.slang --file shared/consts.h=gen/consts.h
+
+# the whole request as JSON on stdin
+echo '{"source": "import sk; ...", "import": {"sk": "module sk; ..."}, "target": ["wgsl"]}' \
+  | redslangc --request -
 ```
+
+`--import` and `--file` serve a file under the name the source asks for, and `#line` directives
+and diagnostics use that name. With `--request`, the source, its modules and files and the
+compile options come as one JSON object whose keys are the long option names, so a build tool
+needs no temporary files; `-o`, `--out-dir` and `--reflection` stay on the command line.
 
 In the JSON output each `--target` gets a key holding its code (SPIR-V as base64),
 `reflection` describes the first target's layout, `diagnostics` is Slang's text and `messages`
@@ -78,7 +90,8 @@ not `Sync`: create one per thread. Every compile runs in its own Slang session, 
 leak from one request into the next.
 
 Files added with `module` or `file` take precedence over a file with the same relative path in
-any directory Slang searches; everything else is read from disk through the search paths.
+any directory Slang searches, and are named by that path in `#line` directives and diagnostics;
+everything else is read from disk through the search paths.
 
 ## Targets and platforms
 
@@ -88,8 +101,8 @@ and SPIR-V assembly need external tools and are not available.
 
 Prebuilt Slang libraries exist for `x86_64-pc-windows-msvc` (both the static and the dynamic C
 runtime, picked by `+crt-static`), `x86_64-unknown-linux-gnu` (built on Ubuntu 22.04, so glibc
-2.35 or newer) and `aarch64-apple-darwin` (macOS 11 or newer). For anything else, build Slang
-yourself as described below.
+2.35 or newer), `aarch64-apple-darwin` and `x86_64-apple-darwin` (macOS 11 or newer). For
+anything else, build Slang yourself as described below.
 
 ## Slang
 

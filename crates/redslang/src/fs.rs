@@ -20,25 +20,32 @@ impl Resolver {
     }
 
     /// The bytes at `path`; valid until the next call.
+    ///
+    /// Slang asks for `<dir>/<name>` once per directory it searches: the importer's directory,
+    /// each search path, and last the empty search path the compiler adds for in-memory files.
+    /// A file stored as `<name>` answers only that last request, so Slang names it `<name>`, and
+    /// hides `<name>` in every other directory.
     pub(crate) fn read(&mut self, path: &str) -> Option<&[u8]> {
-        if let Some(key) = self.memory_key(path) {
+        let key = normalize(path);
+        if self.files.contains_key(&key) {
             return self.files.get(&key).map(Vec::as_slice);
+        }
+        if self.shadows(&key) {
+            return None;
         }
         self.last_read = std::fs::read(path).ok()?;
         Some(&self.last_read)
     }
 
-    /// Slang asks for `<dir>/<name>` once per directory it searches (the importer's directory,
-    /// then each search path), so a file stored as `<name>` answers in every one of them.
-    fn memory_key(&self, path: &str) -> Option<String> {
-        let path = normalize(path);
-        let mut rest = path.as_str();
-        loop {
-            if self.files.contains_key(rest) {
-                return Some(rest.to_owned());
+    fn shadows(&self, key: &str) -> bool {
+        let mut rest = key;
+        while let Some((_, tail)) = rest.split_once('/') {
+            if self.files.contains_key(tail) {
+                return true;
             }
-            rest = rest.split_once('/')?.1;
+            rest = tail;
         }
+        false
     }
 }
 
@@ -77,17 +84,17 @@ mod tests {
     }
 
     #[test]
-    fn memory_files_answer_in_every_directory() {
+    fn memory_files_answer_only_under_their_own_name() {
         let mut r = Resolver::new(&[
             ("helpers.slang".into(), b"h".to_vec()),
             ("engine/math.slang".into(), b"m".to_vec()),
         ]);
-        assert_eq!(r.read("helpers.slang"), Some(&b"h"[..]));
-        assert_eq!(r.read("Свет/helpers.slang"), Some(&b"h"[..]));
-        assert_eq!(r.read(r"C:\x\.\helpers.slang"), Some(&b"h"[..]));
-        assert_eq!(r.read("engine/engine/math.slang"), Some(&b"m"[..]));
+        assert_eq!(r.read("./helpers.slang"), Some(&b"h"[..]));
+        assert_eq!(r.read(r"engine\math.slang"), Some(&b"m"[..]));
+        assert_eq!(r.read("Свет/helpers.slang"), None);
+        assert_eq!(r.read(r"C:\x\.\helpers.slang"), None);
+        assert_eq!(r.read("engine/engine/math.slang"), None);
         assert_eq!(r.read("helpers.slang-module"), None);
-        assert_eq!(r.read("math.slang"), None);
     }
 
     #[test]

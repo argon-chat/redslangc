@@ -213,6 +213,7 @@ fn line_directives_use_the_given_source_name() {
     let output = compiler.compile(&request).unwrap();
     let hlsl = output.targets[0].text().unwrap();
     assert!(hlsl.contains(&format!("#line 13 \"{name}\"")), "{hlsl}");
+    assert!(hlsl.contains(" \"sk.slang\""), "{hlsl}");
     assert!(!hlsl.contains("effects/"), "{hlsl}");
 
     let output = compiler

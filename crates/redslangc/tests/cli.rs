@@ -19,8 +19,11 @@ fn redslangc() -> Command {
 }
 
 fn run_with_stdin(args: &[&str], stdin: &str) -> Output {
-    let mut child = redslangc()
-        .args(args)
+    pipe(redslangc().args(args), stdin)
+}
+
+fn pipe(command: &mut Command, stdin: &str) -> Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -221,7 +224,117 @@ fn files_out_with_non_ascii_paths() {
         .args(["-t", "wgsl", "-t", "hlsl", "-o", "x"])
         .output()
         .unwrap();
-    assert_eq!(both.status.code(), Some(3));
+    assert_eq!(both.status.code(), Some(2));
+}
+
+const EFFECT: &str = "import sk;\n#include \"shared/consts.h\"\n[shader(\"fragment\")]\nfloat4 main() : SV_Target { return tint(float4(SCALE)); }\n";
+
+/// A prelude and a header under file names that no `import` or `#include` would find.
+fn memory_inputs(dir: &Path) -> (PathBuf, PathBuf) {
+    let lib = dir.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let prelude = lib.join("prelude-v2.slang");
+    std::fs::write(
+        &prelude,
+        "module sk;\npublic float4 tint(float4 c) { return c * 0.25; }\n",
+    )
+    .unwrap();
+    let header = lib.join("consts.txt");
+    std::fs::write(&header, "#define SCALE 3.0\n").unwrap();
+    (prelude, header)
+}
+
+#[test]
+fn imports_and_files_come_from_memory_under_their_names() {
+    let tmp = TempDir::new("memory");
+    let (prelude, header) = memory_inputs(&tmp.0);
+    let compile = || {
+        let mut command = redslangc();
+        command
+            .current_dir(&tmp.0)
+            .args(["-t", "hlsl", "--source-name", "effects/glow.slang"])
+            .arg("--import")
+            .arg(format!("sk={}", prelude.display()))
+            .arg("--file")
+            .arg(format!("shared/consts.h={}", header.display()));
+        pipe(&mut command, EFFECT)
+    };
+
+    let out = compile();
+    assert_eq!(out.status.code(), Some(0), "{}", json(&out)["diagnostics"]);
+    let hlsl = json(&out)["hlsl"].as_str().unwrap().to_owned();
+    assert!(hlsl.contains("#line 2 \"sk.slang\""), "{hlsl}");
+    assert!(hlsl.contains("0.25") && hlsl.contains("3.0"), "{hlsl}");
+
+    std::fs::write(
+        &prelude,
+        "module sk;\npublic float4 tint(float4 c) { return nope; }\n",
+    )
+    .unwrap();
+    let out = compile();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json(&out)["messages"][0]["file"], "sk.slang");
+}
+
+#[test]
+fn a_json_request_matches_the_flag_form() {
+    let tmp = TempDir::new("request");
+    let (prelude, header) = memory_inputs(&tmp.0);
+    let flags = run_with_stdin(
+        &[
+            "-t",
+            "hlsl:sm_5_0",
+            "-t",
+            "wgsl",
+            "--module",
+            "glow",
+            "--source-name",
+            "effects/glow.slang",
+            "--import",
+            &format!("sk={}", prelude.display()),
+            "--file",
+            &format!("shared/consts.h={}", header.display()),
+            "-e",
+            "main",
+            "-D",
+            "UNUSED=1",
+            "--matrix-layout",
+            "column-major",
+        ],
+        EFFECT,
+    );
+    assert_eq!(
+        flags.status.code(),
+        Some(0),
+        "{}",
+        json(&flags)["diagnostics"]
+    );
+
+    let request = serde_json::json!({
+        "source": EFFECT,
+        "source-name": "effects/glow.slang",
+        "module": "glow",
+        "import": { "sk": std::fs::read_to_string(&prelude).unwrap() },
+        "file": { "shared/consts.h": std::fs::read_to_string(&header).unwrap() },
+        "target": ["hlsl:sm_5_0", "wgsl"],
+        "entry": ["main"],
+        "define": ["UNUSED=1"],
+        "matrix-layout": "column-major",
+    });
+    let piped = run_with_stdin(&["--request", "-"], &request.to_string());
+    assert_eq!(
+        piped.status.code(),
+        Some(0),
+        "{}",
+        json(&piped)["diagnostics"]
+    );
+    assert_eq!(json(&piped), json(&flags));
+
+    let typo = run_with_stdin(
+        &["--request", "-"],
+        r#"{"source": "", "targets": ["wgsl"]}"#,
+    );
+    assert_eq!(typo.status.code(), Some(2));
 }
 
 #[test]

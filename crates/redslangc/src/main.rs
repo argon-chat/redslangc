@@ -1,21 +1,28 @@
+use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use redslang::{
     Compiler, DebugInfo, Diagnostic, Diagnostics, EntryPoint, Error, MatrixLayout, Optimization,
     Output, Request, Severity, TargetSpec,
 };
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
 
 const EXIT_COMPILE_ERROR: u8 = 1;
+const EXIT_USAGE: u8 = 2;
 const EXIT_TOOL_ERROR: u8 = 3;
 
 /// Compile Slang shaders in-process.
 ///
 /// Reads a .slang file (or stdin) and prints JSON with the code for every --target, reflection
-/// and diagnostics, or writes the code to files with -o / --out-dir.
+/// and diagnostics, or writes the code to files with -o / --out-dir. Modules and include files
+/// can come from other files under names you choose (--import, --file), or the whole request
+/// can come as JSON (--request).
 ///
 /// Exit status: 0 success, 1 the shader has errors, 2 bad arguments, 3 anything else.
 #[derive(Parser, Debug)]
@@ -23,6 +30,27 @@ const EXIT_TOOL_ERROR: u8 = 3;
 struct Cli {
     /// Source file; `-` or nothing reads stdin.
     input: Option<PathBuf>,
+
+    /// Read the source and the options that shape the compile as JSON from FILE (`-` for stdin).
+    ///
+    /// The keys are `source` (required) and the long names of the options below: `source-name`,
+    /// `module`, `import` and `file` (objects from NAME or PATH to the contents), `target`,
+    /// `include`, `define` and `entry` (arrays), `matrix-layout`, `optimization`, `debug`,
+    /// `no-line-directives` and `warnings-as-errors`. -o, --out-dir, --reflection and
+    /// --no-reflection stay on the command line. For example:
+    ///
+    /// {"source": "import sk; ...", "source-name": "effects/glow.slang", "import": {"sk":
+    /// "module sk; ..."}, "target": ["hlsl:sm_5_0", "wgsl"]}
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = [
+            "input", "targets", "include", "imports", "files", "module", "source_name", "defines",
+            "entries", "matrix_layout", "optimization", "debug", "no_line_directives",
+            "warnings_as_errors",
+        ]
+    )]
+    request: Option<PathBuf>,
 
     /// Output target, repeatable: hlsl, wgsl, metal, spirv, glsl. Append `:PROFILE`
     /// for a profile, e.g. `hlsl:sm_5_0`.
@@ -53,6 +81,16 @@ struct Cli {
     /// Directory searched for `import` and `#include`, repeatable.
     #[arg(short = 'I', long = "include", value_name = "DIR")]
     include: Vec<PathBuf>,
+
+    /// Serve FILE as module NAME, repeatable: `import NAME;` finds it without a search path,
+    /// and #line directives and diagnostics call it `NAME.slang` (`a.b` is `a/b.slang`).
+    #[arg(long = "import", value_name = "NAME=FILE")]
+    imports: Vec<Mapping>,
+
+    /// Serve FILE at PATH for `#include` and `import`, repeatable; #line directives and
+    /// diagnostics call it PATH.
+    #[arg(long = "file", value_name = "PATH=FILE")]
+    files: Vec<Mapping>,
 
     /// Module name of the source [default: the file stem, or `shader` for stdin].
     #[arg(short, long = "module", value_name = "NAME")]
@@ -93,13 +131,15 @@ struct Cli {
     warnings_as_errors: bool,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum Layout {
     RowMajor,
     ColumnMajor,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum Level {
     None,
     Default,
@@ -107,12 +147,105 @@ enum Level {
     Maximal,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum Debug {
     None,
     Minimal,
     Standard,
     Maximal,
+}
+
+/// `NAME=FILE` for --import and --file.
+#[derive(Clone, Debug)]
+struct Mapping {
+    name: String,
+    file: PathBuf,
+}
+
+impl FromStr for Mapping {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.split_once('=') {
+            Some((name, file)) if !name.is_empty() && !file.is_empty() => Ok(Mapping {
+                name: name.to_owned(),
+                file: file.into(),
+            }),
+            _ => Err(format!("expected NAME=FILE, got `{s}`")),
+        }
+    }
+}
+
+/// The --request JSON.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct JsonRequest {
+    source: String,
+    source_name: Option<String>,
+    module: Option<String>,
+    #[serde(default)]
+    import: BTreeMap<String, String>,
+    #[serde(default)]
+    file: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "parsed")]
+    target: Vec<TargetSpec>,
+    #[serde(default)]
+    include: Vec<PathBuf>,
+    #[serde(default)]
+    define: Vec<String>,
+    #[serde(default, deserialize_with = "parsed")]
+    entry: Vec<EntryPoint>,
+    matrix_layout: Option<Layout>,
+    optimization: Option<Level>,
+    debug: Option<Debug>,
+    #[serde(default)]
+    no_line_directives: bool,
+    #[serde(default)]
+    warnings_as_errors: bool,
+}
+
+fn parsed<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr<Err: Display>,
+{
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|s| s.parse().map_err(de::Error::custom))
+        .collect()
+}
+
+/// The source and the in-memory files it may import or include.
+struct Sources {
+    source: String,
+    module: Option<String>,
+    source_name: String,
+    imports: Vec<(String, String)>,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+struct Failure {
+    code: u8,
+    message: String,
+}
+
+impl Failure {
+    fn usage(message: impl Into<String>) -> Failure {
+        Failure {
+            code: EXIT_USAGE,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Failure {
+        Failure {
+            code: EXIT_TOOL_ERROR,
+            message,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -126,50 +259,35 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
-    match run(&cli) {
+    match run(cli) {
         Ok(code) => ExitCode::from(code),
-        Err(message) => {
-            eprintln!("redslangc: {message}");
-            ExitCode::from(EXIT_TOOL_ERROR)
+        Err(failure) => {
+            eprintln!("redslangc: {}", failure.message);
+            ExitCode::from(failure.code)
         }
     }
 }
 
-fn run(cli: &Cli) -> Result<u8, String> {
-    let from_stdin = cli.input.as_deref().is_none_or(|p| p == Path::new("-"));
+fn run(mut cli: Cli) -> Result<u8, Failure> {
+    let sources = match cli.request.clone() {
+        Some(path) => read_request(&mut cli, &path)?,
+        None => read_sources(&cli)?,
+    };
     if cli.output.is_some() && cli.targets.len() > 1 {
-        return Err("-o takes one target; use --out-dir for several".into());
+        return Err(Failure::usage(
+            "-o takes one target; use --out-dir for several",
+        ));
     }
     for (i, spec) in cli.targets.iter().enumerate() {
         if cli.targets[..i].iter().any(|t| t.target == spec.target) {
-            return Err(format!("target {} given twice", spec.target));
+            return Err(Failure::usage(format!(
+                "target {} given twice",
+                spec.target
+            )));
         }
     }
 
-    let (source, module, source_name) = if from_stdin {
-        let mut bytes = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("reading stdin: {e}"))?;
-        let source = String::from_utf8(bytes).map_err(|_| "stdin is not UTF-8".to_string())?;
-        let module = cli.module.clone().unwrap_or_else(|| "shader".into());
-        let name = cli
-            .source_name
-            .clone()
-            .unwrap_or_else(|| format!("{module}.slang"));
-        (source, Some(module), name)
-    } else {
-        let path = cli.input.as_deref().unwrap_or(Path::new("-"));
-        let source =
-            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let name = cli
-            .source_name
-            .clone()
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        (source, cli.module.clone(), name)
-    };
-
-    let mut request = Request::new(source_name, source)
+    let mut request = Request::new(sources.source_name, sources.source)
         .matrix_layout(match cli.matrix_layout {
             Layout::RowMajor => MatrixLayout::RowMajor,
             Layout::ColumnMajor => MatrixLayout::ColumnMajor,
@@ -189,8 +307,14 @@ fn run(cli: &Cli) -> Result<u8, String> {
         .line_directives(!cli.no_line_directives)
         .warnings_as_errors(cli.warnings_as_errors)
         .reflection(cli.reflection.is_some() || !cli.no_reflection);
-    if let Some(module) = module {
+    if let Some(module) = sources.module {
         request = request.module_name(module);
+    }
+    for (name, source) in sources.imports {
+        request = request.module(&name, source);
+    }
+    for (path, contents) in sources.files {
+        request = request.file(path, contents);
     }
     for spec in &cli.targets {
         request = request.target(spec.clone());
@@ -212,17 +336,17 @@ fn run(cli: &Cli) -> Result<u8, String> {
 
     if json_mode {
         let (value, code) = match &result {
-            Ok(output) => (json_success(cli, output), 0),
+            Ok(output) => (json_success(&cli, output), 0),
             Err(Error::Compile(diagnostics)) => {
-                (json_failure(cli, diagnostics), EXIT_COMPILE_ERROR)
+                (json_failure(&cli, diagnostics), EXIT_COMPILE_ERROR)
             }
-            Err(other) => return Err(other.to_string()),
+            Err(other) => return Err(other.to_string().into()),
         };
         let mut stdout = std::io::stdout().lock();
         serde_json::to_writer(&mut stdout, &value).map_err(|e| e.to_string())?;
         writeln!(stdout).map_err(|e| e.to_string())?;
         if let Ok(output) = &result {
-            write_reflection(cli, output)?;
+            write_reflection(&cli, output)?;
         }
         return Ok(code);
     }
@@ -233,7 +357,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
             eprint!("{}", diagnostics.raw);
             return Ok(EXIT_COMPILE_ERROR);
         }
-        Err(other) => return Err(other.to_string()),
+        Err(other) => return Err(other.to_string().into()),
     };
     eprint!("{}", output.diagnostics.raw);
     if let Some(file) = &cli.output {
@@ -249,8 +373,96 @@ fn run(cli: &Cli) -> Result<u8, String> {
             )?;
         }
     }
-    write_reflection(cli, &output)?;
+    write_reflection(&cli, &output)?;
     Ok(0)
+}
+
+fn read_stdin() -> Result<String, String> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading stdin: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| "stdin is not UTF-8".to_string())
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_sources(cli: &Cli) -> Result<Sources, String> {
+    let (source, module, source_name) = match cli.input.as_deref().filter(|p| *p != Path::new("-"))
+    {
+        None => {
+            let module = cli.module.clone().unwrap_or_else(|| "shader".into());
+            let name = cli
+                .source_name
+                .clone()
+                .unwrap_or_else(|| format!("{module}.slang"));
+            (read_stdin()?, Some(module), name)
+        }
+        Some(path) => {
+            let name = cli
+                .source_name
+                .clone()
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            (read_text(path)?, cli.module.clone(), name)
+        }
+    };
+    let imports = cli
+        .imports
+        .iter()
+        .map(|m| Ok((m.name.clone(), read_text(&m.file)?)))
+        .collect::<Result<_, String>>()?;
+    let files = cli
+        .files
+        .iter()
+        .map(|m| {
+            let contents =
+                std::fs::read(&m.file).map_err(|e| format!("{}: {e}", m.file.display()))?;
+            Ok((m.name.clone(), contents))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Sources {
+        source,
+        module,
+        source_name,
+        imports,
+        files,
+    })
+}
+
+/// Parses the --request JSON and moves its options into `cli`, which clap has checked are unset.
+fn read_request(cli: &mut Cli, path: &Path) -> Result<Sources, Failure> {
+    let text = if path == Path::new("-") {
+        read_stdin()?
+    } else {
+        read_text(path)?
+    };
+    let r: JsonRequest =
+        serde_json::from_str(&text).map_err(|e| Failure::usage(format!("--request: {e}")))?;
+    if !r.target.is_empty() {
+        cli.targets = r.target;
+    }
+    cli.include = r.include;
+    cli.defines = r.define;
+    cli.entries = r.entry;
+    cli.matrix_layout = r.matrix_layout.unwrap_or(cli.matrix_layout);
+    cli.optimization = r.optimization.unwrap_or(cli.optimization);
+    cli.debug = r.debug.unwrap_or(cli.debug);
+    cli.no_line_directives = r.no_line_directives;
+    cli.warnings_as_errors = r.warnings_as_errors;
+    let module = r.module.unwrap_or_else(|| "shader".into());
+    Ok(Sources {
+        source_name: r.source_name.unwrap_or_else(|| format!("{module}.slang")),
+        module: Some(module),
+        source: r.source,
+        imports: r.import.into_iter().collect(),
+        files: r
+            .file
+            .into_iter()
+            .map(|(path, contents)| (path, contents.into_bytes()))
+            .collect(),
+    })
 }
 
 fn write_reflection(cli: &Cli, output: &Output) -> Result<(), String> {

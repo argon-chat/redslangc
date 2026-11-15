@@ -1,0 +1,110 @@
+# Builds Slang as static libraries for every supported target and publishes them as the
+# `slang-<tag>` release that crates/redslang/build.rs downloads. Run it by hand for a new tag,
+# then copy SHA256SUMS into the PREBUILT table in build.rs.
+name: slang prebuilt
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Slang release tag
+        required: true
+        default: v2026.12
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.key }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            key: x86_64-pc-windows-msvc-mt
+            crt: mt
+          - os: windows-2025
+            key: x86_64-pc-windows-msvc-md
+            crt: md
+          # The oldest hosted image: the glibc the libraries are built against is the floor for
+          # every binary that links them.
+          - os: ubuntu-22.04
+            key: x86_64-unknown-linux-gnu
+            crt: mt
+          - os: macos-15
+            key: aarch64-apple-darwin
+            crt: mt
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      - name: Install Ninja
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update -q && sudo apt-get install -y -q ninja-build ;;
+            macOS) brew install ninja ;;
+            Windows) choco install ninja --no-progress -y ;;
+          esac
+
+      - name: Build and package
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          KEY: ${{ matrix.key }}
+          CRT: ${{ matrix.crt }}
+        run: |
+          work="$RUNNER_TEMP"
+          tar_flags=()
+          if [ "$RUNNER_OS" = Windows ]; then
+            work=$(cygpath -m "$RUNNER_TEMP")
+            tar_flags=(--force-local)
+          fi
+          start=$(date +%s)
+          scripts/build-slang.sh "$TAG" "$work/slang" "$work/out" "$CRT"
+          echo "::notice title=$KEY::built in $(( $(date +%s) - start )) s"
+          archive="slang-${TAG#v}-$KEY.tar.gz"
+          tar "${tar_flags[@]}" -czf "$archive" -C "$work/out" .
+          ls -l "$archive"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.key }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLANG_TAG: ${{ inputs.tag }}
+          TAG: slang-${{ inputs.tag }}
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          ls -l
+          notes="Slang $SLANG_TAG built as static libraries for redslang (crates/redslang/build.rs downloads these). Built by the slang prebuilt workflow from https://github.com/shader-slang/slang/releases/tag/$SLANG_TAG. Slang is Apache-2.0 WITH LLVM-exception; each archive carries the licenses of everything linked in under licenses/."
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber ./*.tar.gz SHA256SUMS
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Slang $SLANG_TAG (static, for redslang)" --notes "$notes" --latest=false \
+              ./*.tar.gz SHA256SUMS
+          fi

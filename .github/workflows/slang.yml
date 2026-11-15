@@ -1,6 +1,7 @@
 # Builds Slang as static libraries for every supported target and publishes them as the
 # `slang-<tag>` release that crates/redslang/build.rs downloads. Run it by hand for a new tag,
-# then copy SHA256SUMS into the PREBUILT table in build.rs.
+# then copy SHA256SUMS into the PREBUILT table in build.rs. To add a platform to an existing
+# release, list its key in `only`; archives already published are never replaced.
 name: slang prebuilt
 
 on:
@@ -10,6 +11,10 @@ on:
         description: Slang release tag
         required: true
         default: v2026.12
+      only:
+        description: Build only these keys, comma-separated (empty builds every key)
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -36,13 +41,20 @@ jobs:
           - os: macos-15
             key: aarch64-apple-darwin
             crt: mt
+          - os: macos-15-intel
+            key: x86_64-apple-darwin
+            crt: mt
+    env:
+      SELECTED: ${{ inputs.only == '' || contains(format(',{0},', inputs.only), format(',{0},', matrix.key)) }}
     steps:
       - uses: actions/checkout@v4
+        if: env.SELECTED == 'true'
 
       - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+        if: env.SELECTED == 'true' && runner.os == 'Windows'
 
       - name: Install Ninja
+        if: env.SELECTED == 'true'
         shell: bash
         run: |
           case "$RUNNER_OS" in
@@ -52,6 +64,7 @@ jobs:
           esac
 
       - name: Build and package
+        if: env.SELECTED == 'true'
         shell: bash
         env:
           TAG: ${{ inputs.tag }}
@@ -73,6 +86,7 @@ jobs:
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
+        if: env.SELECTED == 'true'
         with:
           name: ${{ matrix.key }}
           path: ${{ env.ARCHIVE }}
@@ -97,13 +111,25 @@ jobs:
           TAG: slang-${{ inputs.tag }}
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum *.tar.gz > ../built.sums
+          cat ../built.sums
           ls -l
           notes="Slang $SLANG_TAG built as static libraries for redslang (crates/redslang/build.rs downloads these). Built by the slang prebuilt workflow from https://github.com/shader-slang/slang/releases/tag/$SLANG_TAG. Slang is Apache-2.0 WITH LLVM-exception; each archive carries the licenses of everything linked in under licenses/."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber ./*.tar.gz SHA256SUMS
+            published=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+            for archive in *.tar.gz; do
+              if grep -qxF "$archive" <<<"$published"; then
+                echo "::error::$TAG already has $archive; delete it by hand to replace it"
+                exit 1
+              fi
+            done
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -O ../published.sums
+            sort -k2,2 ../published.sums ../built.sums > SHA256SUMS
+            cat SHA256SUMS
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" ./*.tar.gz
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber SHA256SUMS
           else
+            mv ../built.sums SHA256SUMS
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "Slang $SLANG_TAG (static, for redslang)" --notes "$notes" --latest=false \
               ./*.tar.gz SHA256SUMS

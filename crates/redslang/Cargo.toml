@@ -1,0 +1,32 @@
+[package]
+name = "redslang"
+description = "Run the Slang shader compiler in-process: several targets per call, reflection JSON, structured diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["slang", "shader", "wgsl", "hlsl", "spirv"]
+categories = ["graphics", "game-development", "compilers"]
+links = "slang"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1.2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+serde_json = "1"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

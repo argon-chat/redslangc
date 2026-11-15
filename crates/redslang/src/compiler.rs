@@ -1,0 +1,390 @@
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::ptr;
+use std::sync::Mutex;
+
+use crate::diagnostics::Diagnostics;
+use crate::error::Error;
+use crate::fs::Resolver;
+use crate::reflection::repair_json;
+use crate::request::{DebugInfo, MatrixLayout, Optimization, Request, Target, TargetSpec};
+use crate::sys;
+
+/// The Slang release linked into this build, e.g. `2026.12`.
+pub fn slang_version() -> &'static str {
+    // SAFETY: the shim returns a pointer to a static NUL-terminated string literal.
+    unsafe { CStr::from_ptr(sys::rs_slang_version()) }
+        .to_str()
+        .unwrap_or("unknown")
+}
+
+/// Code and reflection for one target.
+#[derive(Clone, Debug)]
+pub struct TargetOutput {
+    /// The target and profile this was compiled for.
+    pub spec: TargetSpec,
+    /// Generated code: UTF-8 text, or SPIR-V words for [`Target::Spirv`].
+    pub code: Vec<u8>,
+    /// Reflection JSON for this target's layout, when requested.
+    pub reflection: Option<String>,
+}
+
+impl TargetOutput {
+    /// The target.
+    pub fn target(&self) -> Target {
+        self.spec.target
+    }
+
+    /// The code as text; `None` for binary targets or invalid UTF-8.
+    pub fn text(&self) -> Option<&str> {
+        if self.spec.target.is_binary() {
+            return None;
+        }
+        std::str::from_utf8(&self.code).ok()
+    }
+}
+
+/// A successful compilation.
+#[derive(Clone, Debug)]
+pub struct Output {
+    /// One entry per requested target, in request order.
+    pub targets: Vec<TargetOutput>,
+    /// Warnings and notes; a failed compile reports through [`Error::Compile`] instead.
+    pub diagnostics: Diagnostics,
+}
+
+impl Output {
+    /// The first output for `target`.
+    pub fn get(&self, target: Target) -> Option<&TargetOutput> {
+        self.targets.iter().find(|t| t.spec.target == target)
+    }
+}
+
+/// A Slang global session, reused across compiles.
+///
+/// A global session is not thread-safe, so a `Compiler` is `Send` but not `Sync`: move it to a
+/// worker or create one per thread. Each [`compile`](Compiler::compile) runs in a fresh Slang
+/// session, so requests never see each other's modules.
+pub struct Compiler {
+    global: *mut c_void,
+}
+
+impl std::fmt::Debug for Compiler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Compiler")
+            .field("slang", &slang_version())
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: a global session has no thread affinity; it only forbids concurrent use, which `&mut
+// self` on `compile` and the absence of `Sync` rule out.
+unsafe impl Send for Compiler {}
+
+impl Drop for Compiler {
+    fn drop(&mut self) {
+        // SAFETY: `global` is the reference `rs_global_session_create` gave us.
+        unsafe { sys::rs_global_session_release(self.global) };
+    }
+}
+
+static CREATE: Mutex<()> = Mutex::new(());
+
+impl Compiler {
+    /// Creates a global session. This sets up Slang's core module and takes around 0.1 s, so
+    /// keep the compiler around.
+    pub fn new() -> Result<Compiler, Error> {
+        let mut global = ptr::null_mut();
+        let result = {
+            // Slang's one-time global initialization is not documented as thread-safe.
+            let _guard = CREATE.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `global` is a valid out-pointer.
+            unsafe { sys::rs_global_session_create(&mut global) }
+        };
+        if result < 0 || global.is_null() {
+            return Err(Error::Slang {
+                call: "slang_createGlobalSession2",
+                code: result,
+                message: String::new(),
+            });
+        }
+        Ok(Compiler { global })
+    }
+
+    /// Compiles `request` for each of its targets.
+    pub fn compile(&mut self, request: &Request) -> Result<Output, Error> {
+        if request.targets.is_empty() {
+            return Err(Error::InvalidInput("no targets requested".into()));
+        }
+        let strings = Strings::new(request)?;
+        let targets: Vec<sys::RsTarget> = request
+            .targets
+            .iter()
+            .zip(&strings.profiles)
+            .map(|(spec, profile)| sys::RsTarget {
+                format: spec.target.slang_format(),
+                profile: profile.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+            })
+            .collect();
+        let search_paths: Vec<*const c_char> =
+            strings.search_paths.iter().map(|s| s.as_ptr()).collect();
+        let macro_names: Vec<*const c_char> =
+            strings.defines.iter().map(|d| d.0.as_ptr()).collect();
+        let macro_values: Vec<*const c_char> =
+            strings.defines.iter().map(|d| d.1.as_ptr()).collect();
+        let entry_points: Vec<sys::RsEntryPoint> = request
+            .entry_points
+            .iter()
+            .zip(&strings.entry_points)
+            .map(|(entry, name)| sys::RsEntryPoint {
+                name: name.as_ptr(),
+                stage: entry.stage.map_or(0, |s| s.slang_stage()),
+            })
+            .collect();
+
+        let mut resolver = Resolver::new(&request.files);
+        let raw = sys::RsRequest {
+            source_name: strings.source_name.as_ptr(),
+            module_name: strings.module_name.as_ptr(),
+            source: request.source.as_ptr().cast(),
+            source_len: request.source.len(),
+            targets: targets.as_ptr(),
+            target_count: targets.len(),
+            search_paths: search_paths.as_ptr(),
+            search_path_count: search_paths.len(),
+            macro_names: macro_names.as_ptr(),
+            macro_values: macro_values.as_ptr(),
+            macro_count: macro_names.len(),
+            entry_points: entry_points.as_ptr(),
+            entry_point_count: entry_points.len(),
+            matrix_layout: match request.matrix_layout {
+                MatrixLayout::RowMajor => 1,
+                MatrixLayout::ColumnMajor => 2,
+            },
+            optimization: optimization_level(request.optimization),
+            debug_info: debug_level(request.debug_info),
+            line_directives: request.line_directives.into(),
+            reflection: request.reflection.into(),
+            warnings_as_errors: request.warnings_as_errors.into(),
+            read: read_callback,
+            read_user: (&raw mut resolver).cast(),
+        };
+
+        let mut collected = Collected {
+            diagnostics: String::new(),
+            code: vec![None; targets.len()],
+            reflection: vec![None; targets.len()],
+            messages: Vec::new(),
+        };
+        // SAFETY: every pointer in `raw` borrows from locals that outlive the call; the shim
+        // invokes `read_callback` and `sink_callback` only during it, with the user pointers we pass.
+        let result = unsafe {
+            sys::rs_compile(
+                self.global,
+                &raw,
+                sink_callback,
+                (&raw mut collected).cast(),
+            )
+        };
+
+        collected.diagnostics = Diagnostics::without_spirv_opt(collected.diagnostics);
+        match result {
+            sys::RS_OK => {}
+            sys::RS_COMPILE_FAILED => {
+                let mut raw = collected.diagnostics;
+                for (index, _) in &collected.messages {
+                    if let Some(entry) = request.entry_points.get(*index) {
+                        raw.push_str(&format!(
+                            "error: entry point '{}' not found in {}{}\n",
+                            entry.name,
+                            request.source_name,
+                            if entry.stage.is_none() {
+                                " (give it a [shader(\"...\")] attribute or name its stage)"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                }
+                return Err(Error::Compile(Diagnostics::parse(raw)));
+            }
+            sys::RS_INVALID => {
+                let (index, _) = collected.messages.first().cloned().unwrap_or_default();
+                let spec = &request.targets[index.min(request.targets.len() - 1)];
+                return Err(Error::InvalidInput(format!(
+                    "unknown profile `{}` for target {}",
+                    spec.profile.as_deref().unwrap_or_default(),
+                    spec.target
+                )));
+            }
+            code => {
+                let message = collected
+                    .messages
+                    .iter()
+                    .map(|(_, m)| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(Error::Slang {
+                    call: "compile",
+                    code,
+                    message: format!("{message}\n{}", collected.diagnostics),
+                });
+            }
+        }
+
+        let mut outputs = Vec::with_capacity(request.targets.len());
+        for ((spec, code), reflection) in request
+            .targets
+            .iter()
+            .zip(collected.code)
+            .zip(collected.reflection)
+        {
+            let mut code = code.unwrap_or_default();
+            while !spec.target.is_binary() && code.last() == Some(&0) {
+                code.pop();
+            }
+            outputs.push(TargetOutput {
+                spec: spec.clone(),
+                code,
+                reflection: reflection.map(|json| repair_json(&String::from_utf8_lossy(&json))),
+            });
+        }
+        Ok(Output {
+            targets: outputs,
+            diagnostics: Diagnostics::parse(collected.diagnostics),
+        })
+    }
+}
+
+struct Collected {
+    diagnostics: String,
+    code: Vec<Option<Vec<u8>>>,
+    reflection: Vec<Option<Vec<u8>>>,
+    messages: Vec<(usize, String)>,
+}
+
+unsafe extern "C" fn read_callback(
+    user: *mut c_void,
+    path: *const c_char,
+    data: *mut *const u8,
+    len: *mut usize,
+) -> i32 {
+    // SAFETY: `user` is the `Resolver` passed in `RsRequest::read_user`, alive for the compile;
+    // `path` is a NUL-terminated string from Slang; `data` and `len` are valid out-pointers.
+    unsafe {
+        let resolver = &mut *user.cast::<Resolver>();
+        let path = CStr::from_ptr(path).to_string_lossy();
+        match resolver.read(&path) {
+            Some(bytes) => {
+                *data = bytes.as_ptr();
+                *len = bytes.len();
+                0
+            }
+            None => 1,
+        }
+    }
+}
+
+unsafe extern "C" fn sink_callback(
+    user: *mut c_void,
+    kind: u32,
+    index: usize,
+    data: *const c_void,
+    len: usize,
+) {
+    // SAFETY: `user` is the `Collected` passed to `rs_compile`; `data` points at `len` bytes
+    // that live for the duration of this call.
+    let (collected, bytes) = unsafe {
+        let bytes = if data.is_null() || len == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(data.cast::<u8>(), len)
+        };
+        (&mut *user.cast::<Collected>(), bytes)
+    };
+    match kind {
+        sys::RS_DIAGNOSTICS => {
+            let text = String::from_utf8_lossy(bytes);
+            collected.diagnostics.push_str(text.trim_end_matches('\0'));
+        }
+        sys::RS_CODE => {
+            if let Some(slot) = collected.code.get_mut(index) {
+                *slot = Some(bytes.to_vec());
+            }
+        }
+        sys::RS_REFLECTION => {
+            if let Some(slot) = collected.reflection.get_mut(index) {
+                *slot = Some(bytes.to_vec());
+            }
+        }
+        sys::RS_MESSAGE => collected
+            .messages
+            .push((index, String::from_utf8_lossy(bytes).into_owned())),
+        _ => {}
+    }
+}
+
+fn optimization_level(level: Optimization) -> i32 {
+    match level {
+        Optimization::None => 0,
+        Optimization::Default => 1,
+        Optimization::High => 2,
+        Optimization::Maximal => 3,
+    }
+}
+
+fn debug_level(level: DebugInfo) -> i32 {
+    match level {
+        DebugInfo::None => 0,
+        DebugInfo::Minimal => 1,
+        DebugInfo::Standard => 2,
+        DebugInfo::Maximal => 3,
+    }
+}
+
+/// NUL-terminated copies of every string handed to Slang, alive for the whole compile.
+struct Strings {
+    source_name: CString,
+    module_name: CString,
+    profiles: Vec<Option<CString>>,
+    search_paths: Vec<CString>,
+    defines: Vec<(CString, CString)>,
+    entry_points: Vec<CString>,
+}
+
+impl Strings {
+    fn new(request: &Request) -> Result<Strings, Error> {
+        let c = |what: &str, s: &str| {
+            CString::new(s).map_err(|_| Error::InvalidInput(format!("{what} contains a NUL byte")))
+        };
+        let mut search_paths = Vec::new();
+        for dir in &request.search_paths {
+            let Some(text) = dir.to_str() else {
+                return Err(Error::InvalidInput(format!(
+                    "search path {} is not valid UTF-8",
+                    dir.display()
+                )));
+            };
+            search_paths.push(c("search path", text)?);
+        }
+        Ok(Strings {
+            source_name: c("source name", &request.source_name)?,
+            module_name: c("module name", &request.effective_module_name())?,
+            profiles: request
+                .targets
+                .iter()
+                .map(|t| t.profile.as_deref().map(|p| c("profile", p)).transpose())
+                .collect::<Result<_, _>>()?,
+            search_paths,
+            defines: request
+                .defines
+                .iter()
+                .map(|(n, v)| Ok((c("macro name", n)?, c("macro value", v)?)))
+                .collect::<Result<_, Error>>()?,
+            entry_points: request
+                .entry_points
+                .iter()
+                .map(|e| c("entry point", &e.name))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}

@@ -1,0 +1,110 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish-crates:
+        description: Publish redslang and redslangc to crates.io (needs the CARGO_REGISTRY_TOKEN secret)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    if: github.event_name == 'push'
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            # No Visual C++ redistributable needed on the user's machine.
+            rustflags: -C target-feature=+crt-static
+            prebuilt: x86_64-pc-windows-msvc-mt
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            prebuilt: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+            prebuilt: aarch64-apple-darwin
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked -p redslangc
+
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PREBUILT: ${{ matrix.prebuilt }}
+        run: |
+          name="redslangc-$GITHUB_REF_NAME-$TARGET"
+          mkdir -p "$name"
+          exe=redslangc
+          if [ "$RUNNER_OS" = Windows ]; then exe=redslangc.exe; fi
+          cp "target/release/$exe" LICENSE README.md CHANGELOG.md "$name/"
+          licenses=$(ls -d "$HOME"/.cargo/redslang/slang-*-"$PREBUILT"-*/licenses | head -n 1)
+          cp -r "$licenses" "$name/licenses"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip "$name.zip" "$name" >/dev/null
+            echo "ASSET=$name.zip" >> "$GITHUB_ENV"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            /^## / { if (found) exit; if (index($0, "[" v "]") || index($0, " " v)) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "CHANGELOG.md has no section for $version" >&2
+            exit 1
+          fi
+          (cd dist && sha256sum * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --title "redslangc $GITHUB_REF_NAME" --notes-file notes.md dist/*
+
+  publish-crates:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish-crates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo publish --locked -p redslang
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - run: cargo publish --locked -p redslangc
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

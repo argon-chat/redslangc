@@ -31,6 +31,10 @@ const PREBUILT: &[(&str, &str)] = &[
         "aarch64-apple-darwin",
         "c79c0f42100d2c846893b9994afe3482bf60319dd777663c285bd45e0fb52315",
     ),
+    (
+        "x86_64-apple-darwin",
+        "a0956ae50df80df760081535ef6e13c0b40190c66443fc7c464aea29dd34b2b0",
+    ),
 ];
 
 const MAX_ARCHIVE_BYTES: u64 = 1 << 30;

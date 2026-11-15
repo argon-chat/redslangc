@@ -35,8 +35,13 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             prebuilt: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            prebuilt: x86_64-apple-darwin
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # The prebuilt Slang targets macOS 11; Rust's x86_64 default is older.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

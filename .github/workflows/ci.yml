@@ -51,6 +51,8 @@ jobs:
             os: ubuntu-24.04
           - name: macos-aarch64
             os: macos-15
+          - name: macos-x86_64
+            os: macos-15-intel
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
@@ -59,7 +61,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cargo/redslang
-          key: slang-prebuilt-${{ runner.os }}-${{ hashFiles('crates/redslang/build.rs') }}
+          key: slang-prebuilt-${{ matrix.name }}-${{ hashFiles('crates/redslang/build.rs') }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.rustflags }}

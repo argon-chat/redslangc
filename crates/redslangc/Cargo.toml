@@ -1,0 +1,20 @@
+[package]
+name = "redslangc"
+description = "Command-line Slang shader compiler that runs Slang in-process: stdin/stdout, several targets per run, JSON output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["slang", "shader", "wgsl", "hlsl", "cli"]
+categories = ["graphics", "game-development", "command-line-utilities"]
+
+[dependencies]
+redslang.workspace = true
+clap = { version = "4", features = ["derive", "string"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,372 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+use redslang::{
+    Compiler, DebugInfo, Diagnostic, Diagnostics, EntryPoint, Error, MatrixLayout, Optimization,
+    Output, Request, Severity, TargetSpec,
+};
+use serde_json::{Map, Value, json};
+
+const EXIT_COMPILE_ERROR: u8 = 1;
+const EXIT_TOOL_ERROR: u8 = 3;
+
+/// Compile Slang shaders in-process.
+///
+/// Reads a .slang file (or stdin) and prints JSON with the code for every --target, reflection
+/// and diagnostics, or writes the code to files with -o / --out-dir.
+///
+/// Exit status: 0 success, 1 the shader has errors, 2 bad arguments, 3 anything else.
+#[derive(Parser, Debug)]
+#[command(name = "redslangc")]
+struct Cli {
+    /// Source file; `-` or nothing reads stdin.
+    input: Option<PathBuf>,
+
+    /// Output target, repeatable: hlsl, wgsl, metal, spirv, glsl. Append `:PROFILE`
+    /// for a profile, e.g. `hlsl:sm_5_0`.
+    #[arg(
+        short,
+        long = "target",
+        value_name = "TARGET[:PROFILE]",
+        default_value = "wgsl"
+    )]
+    targets: Vec<TargetSpec>,
+
+    /// Write the code to FILE instead of printing JSON (one target only).
+    #[arg(short, long, value_name = "FILE", conflicts_with = "out_dir")]
+    output: Option<PathBuf>,
+
+    /// Write `<module>.<ext>` per target into DIR instead of printing JSON.
+    #[arg(long, value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+
+    /// Also write the first target's reflection JSON to FILE.
+    #[arg(long, value_name = "FILE")]
+    reflection: Option<PathBuf>,
+
+    /// Leave reflection out of the JSON output.
+    #[arg(long)]
+    no_reflection: bool,
+
+    /// Directory searched for `import` and `#include`, repeatable.
+    #[arg(short = 'I', long = "include", value_name = "DIR")]
+    include: Vec<PathBuf>,
+
+    /// Module name of the source [default: the file stem, or `shader` for stdin].
+    #[arg(short, long = "module", value_name = "NAME")]
+    module: Option<String>,
+
+    /// Name used for the source in #line directives and diagnostics [default: the input path as
+    /// given, or `<module>.slang` for stdin].
+    #[arg(long, value_name = "NAME")]
+    source_name: Option<String>,
+
+    /// Preprocessor macro, repeatable.
+    #[arg(short = 'D', long = "define", value_name = "NAME[=VALUE]")]
+    defines: Vec<String>,
+
+    /// Entry point to compile, repeatable [default: every `[shader(...)]` function]. Append
+    /// `:STAGE` when the function has no `[shader]` attribute.
+    #[arg(short, long = "entry", value_name = "NAME[:STAGE]")]
+    entries: Vec<EntryPoint>,
+
+    /// Matrix layout.
+    #[arg(long, value_enum, default_value_t = Layout::RowMajor)]
+    matrix_layout: Layout,
+
+    /// Optimization level.
+    #[arg(short = 'O', long, value_enum, default_value_t = Level::Default)]
+    optimization: Level,
+
+    /// Debug information level.
+    #[arg(short = 'g', long = "debug", value_enum, default_value_t = Debug::None)]
+    debug: Debug,
+
+    /// Omit #line directives.
+    #[arg(long)]
+    no_line_directives: bool,
+
+    /// Treat warnings as errors.
+    #[arg(long)]
+    warnings_as_errors: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Layout {
+    RowMajor,
+    ColumnMajor,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Level {
+    None,
+    Default,
+    High,
+    Maximal,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Debug {
+    None,
+    Minimal,
+    Standard,
+    Maximal,
+}
+
+fn main() -> ExitCode {
+    let version = format!(
+        "{} (Slang {})",
+        env!("CARGO_PKG_VERSION"),
+        redslang::slang_version()
+    );
+    let matches = Cli::command().version(version).get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
+    match run(&cli) {
+        Ok(code) => ExitCode::from(code),
+        Err(message) => {
+            eprintln!("redslangc: {message}");
+            ExitCode::from(EXIT_TOOL_ERROR)
+        }
+    }
+}
+
+fn run(cli: &Cli) -> Result<u8, String> {
+    let from_stdin = cli.input.as_deref().is_none_or(|p| p == Path::new("-"));
+    if cli.output.is_some() && cli.targets.len() > 1 {
+        return Err("-o takes one target; use --out-dir for several".into());
+    }
+    for (i, spec) in cli.targets.iter().enumerate() {
+        if cli.targets[..i].iter().any(|t| t.target == spec.target) {
+            return Err(format!("target {} given twice", spec.target));
+        }
+    }
+
+    let (source, module, source_name) = if from_stdin {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("reading stdin: {e}"))?;
+        let source = String::from_utf8(bytes).map_err(|_| "stdin is not UTF-8".to_string())?;
+        let module = cli.module.clone().unwrap_or_else(|| "shader".into());
+        let name = cli
+            .source_name
+            .clone()
+            .unwrap_or_else(|| format!("{module}.slang"));
+        (source, Some(module), name)
+    } else {
+        let path = cli.input.as_deref().unwrap_or(Path::new("-"));
+        let source =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = cli
+            .source_name
+            .clone()
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        (source, cli.module.clone(), name)
+    };
+
+    let mut request = Request::new(source_name, source)
+        .matrix_layout(match cli.matrix_layout {
+            Layout::RowMajor => MatrixLayout::RowMajor,
+            Layout::ColumnMajor => MatrixLayout::ColumnMajor,
+        })
+        .optimization(match cli.optimization {
+            Level::None => Optimization::None,
+            Level::Default => Optimization::Default,
+            Level::High => Optimization::High,
+            Level::Maximal => Optimization::Maximal,
+        })
+        .debug_info(match cli.debug {
+            Debug::None => DebugInfo::None,
+            Debug::Minimal => DebugInfo::Minimal,
+            Debug::Standard => DebugInfo::Standard,
+            Debug::Maximal => DebugInfo::Maximal,
+        })
+        .line_directives(!cli.no_line_directives)
+        .warnings_as_errors(cli.warnings_as_errors)
+        .reflection(cli.reflection.is_some() || !cli.no_reflection);
+    if let Some(module) = module {
+        request = request.module_name(module);
+    }
+    for spec in &cli.targets {
+        request = request.target(spec.clone());
+    }
+    for dir in &cli.include {
+        request = request.search_path(dir);
+    }
+    for define in &cli.defines {
+        let (name, value) = define.split_once('=').unwrap_or((define, ""));
+        request = request.define(name, value);
+    }
+    for entry in &cli.entries {
+        request = request.entry_point(entry.clone());
+    }
+
+    let mut compiler = Compiler::new().map_err(|e| e.to_string())?;
+    let json_mode = cli.output.is_none() && cli.out_dir.is_none();
+    let result = compiler.compile(&request);
+
+    if json_mode {
+        let (value, code) = match &result {
+            Ok(output) => (json_success(cli, output), 0),
+            Err(Error::Compile(diagnostics)) => {
+                (json_failure(cli, diagnostics), EXIT_COMPILE_ERROR)
+            }
+            Err(other) => return Err(other.to_string()),
+        };
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &value).map_err(|e| e.to_string())?;
+        writeln!(stdout).map_err(|e| e.to_string())?;
+        if let Ok(output) = &result {
+            write_reflection(cli, output)?;
+        }
+        return Ok(code);
+    }
+
+    let output = match result {
+        Ok(output) => output,
+        Err(Error::Compile(diagnostics)) => {
+            eprint!("{}", diagnostics.raw);
+            return Ok(EXIT_COMPILE_ERROR);
+        }
+        Err(other) => return Err(other.to_string()),
+    };
+    eprint!("{}", output.diagnostics.raw);
+    if let Some(file) = &cli.output {
+        write_file(file, &output.targets[0].code)?;
+    }
+    if let Some(dir) = &cli.out_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let stem = request.effective_module_name();
+        for target in &output.targets {
+            write_file(
+                &dir.join(format!("{stem}.{}", target.target().extension())),
+                &target.code,
+            )?;
+        }
+    }
+    write_reflection(cli, &output)?;
+    Ok(0)
+}
+
+fn write_reflection(cli: &Cli, output: &Output) -> Result<(), String> {
+    let Some(file) = &cli.reflection else {
+        return Ok(());
+    };
+    let json = output.targets[0].reflection.as_deref().unwrap_or("null");
+    write_file(file, json.as_bytes())
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn json_success(cli: &Cli, output: &Output) -> Value {
+    let mut map = Map::new();
+    map.insert("ok".into(), Value::Bool(true));
+    for target in &output.targets {
+        let code = match target.text() {
+            Some(text) => Value::String(text.to_owned()),
+            None => Value::String(base64(&target.code)),
+        };
+        map.insert(target.target().name().into(), code);
+    }
+    let reflection = if cli.no_reflection {
+        Value::Null
+    } else {
+        output.targets[0]
+            .reflection
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or(Value::Null)
+    };
+    map.insert("reflection".into(), reflection);
+    map.insert(
+        "diagnostics".into(),
+        Value::String(output.diagnostics.raw.clone()),
+    );
+    map.insert("messages".into(), messages(&output.diagnostics));
+    Value::Object(map)
+}
+
+fn json_failure(cli: &Cli, diagnostics: &Diagnostics) -> Value {
+    let mut map = Map::new();
+    map.insert("ok".into(), Value::Bool(false));
+    for spec in &cli.targets {
+        map.insert(spec.target.name().into(), Value::Null);
+    }
+    map.insert("reflection".into(), Value::Null);
+    map.insert("diagnostics".into(), Value::String(diagnostics.raw.clone()));
+    map.insert("messages".into(), messages(diagnostics));
+    Value::Object(map)
+}
+
+fn messages(diagnostics: &Diagnostics) -> Value {
+    Value::Array(diagnostics.items.iter().map(message).collect())
+}
+
+fn message(d: &Diagnostic) -> Value {
+    json!({
+        "severity": match d.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Note => "note",
+        },
+        "file": d.file,
+        "line": d.line,
+        "column": d.column,
+        "code": d.code,
+        "message": d.message,
+    })
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        let cases = [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(base64(input.as_bytes()), expected);
+        }
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+}

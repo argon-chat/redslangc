@@ -42,16 +42,16 @@ impl Diagnostics {
         Diagnostics { raw, items }
     }
 
-    /// Drops the complaint that spirv-opt is missing: the static build has no slang-glslang by
-    /// design, and SPIR-V is emitted unoptimized by spirv-opt but otherwise complete.
+    /// Drops the complaints that spirv-opt and the libraries Slang probes for it are missing:
+    /// the static build leaves out slang-glslang by design, and SPIR-V is complete without it.
     pub(crate) fn without_spirv_opt(raw: String) -> String {
-        if !raw.contains("'slang-glslang'") && !raw.contains("'spirv-opt'") {
+        if !raw.contains("failed to load") {
             return raw;
         }
         raw.lines()
             .filter(|l| {
                 !l.contains("failed to load downstream compiler 'spirv-opt'")
-                    && !l.contains("failed to load dynamic library 'slang-glslang'")
+                    && !l.contains("failed to load dynamic library '")
             })
             .map(|l| format!("{l}\n"))
             .collect()
@@ -252,6 +252,19 @@ abort compilation: fatal error[E40003]: compilation ceased
         assert_eq!(d.items[1].file.as_deref(), Some(r"C:\s\b.slang"));
         assert_eq!(d.items[1].column, Some(7));
         assert_eq!(d.items[1].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn drops_missing_spirv_opt_noise_only() {
+        let raw = "error[E00100]: failed to load downstream compiler 'spirv-opt'\n\
+                   note[E99996]: failed to load dynamic library 'pthread'\n\
+                   note[E99996]: failed to load dynamic library 'slang-glslang-2026.12'\n\
+                   warning[E30081]: implicit conversion not recommended\n";
+        assert_eq!(
+            Diagnostics::without_spirv_opt(raw.to_owned()),
+            "warning[E30081]: implicit conversion not recommended\n"
+        );
+        assert_eq!(Diagnostics::without_spirv_opt("x\n".into()), "x\n");
     }
 
     #[test]

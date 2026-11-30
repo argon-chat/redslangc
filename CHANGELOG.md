@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2 (2026-11-30)
+
+- Prebuilt Slang and release binaries for Linux arm64 (`aarch64-unknown-linux-gnu`), built
+  against the same glibc as the x86_64 ones.
+
 ## 0.1.1 (2026-11-15)
 
 - `redslangc --import NAME=FILE` and `--file PATH=FILE` serve modules and include files from

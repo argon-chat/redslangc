@@ -28,6 +28,10 @@ const PREBUILT: &[(&str, &str)] = &[
         "30bfe34a4734d31cadfc7713ceb899c849094118f929a93993bee742292a9c66",
     ),
     (
+        "aarch64-unknown-linux-gnu",
+        "729cd5e8b396a8a4e64a643331d1262fb03c5b5a871c1de50af585b22fc5084f",
+    ),
+    (
         "aarch64-apple-darwin",
         "c79c0f42100d2c846893b9994afe3482bf60319dd777663c285bd45e0fb52315",
     ),

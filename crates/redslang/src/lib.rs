@@ -22,6 +22,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "codegen")]
+pub mod codegen;
 mod compiler;
 mod diagnostics;
 mod error;

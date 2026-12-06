@@ -8,10 +8,14 @@ use std::str::FromStr;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use redslang::{
     Compiler, DebugInfo, Diagnostic, Diagnostics, EntryPoint, Error, MatrixLayout, Optimization,
-    Output, Request, Severity, TargetSpec,
+    Output, Request, Severity, Target, TargetSpec,
 };
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
+
+mod codegen;
+
+use codegen::CodegenRequest;
 
 const EXIT_COMPILE_ERROR: u8 = 1;
 const EXIT_USAGE: u8 = 2;
@@ -22,7 +26,8 @@ const EXIT_TOOL_ERROR: u8 = 3;
 /// Reads a .slang file (or stdin) and prints JSON with the code for every --target, reflection
 /// and diagnostics, or writes the code to files with -o / --out-dir. Modules and include files
 /// can come from other files under names you choose (--import, --file), or the whole request
-/// can come as JSON (--request).
+/// can come as JSON (--request). With --codegen the WGSL also becomes SPIR-V, DXIL and metallib
+/// blobs per entry point, translated by naga for a given pipeline layout.
 ///
 /// Exit status: 0 success, 1 the shader has errors, 2 bad arguments, 3 anything else.
 #[derive(Parser, Debug)]
@@ -36,8 +41,9 @@ struct Cli {
     /// The keys are `source` (required) and the long names of the options below: `source-name`,
     /// `module`, `import` and `file` (objects from NAME or PATH to the contents), `target`,
     /// `include`, `define` and `entry` (arrays), `matrix-layout`, `optimization`, `debug`,
-    /// `no-line-directives` and `warnings-as-errors`. -o, --out-dir, --reflection and
-    /// --no-reflection stay on the command line. For example:
+    /// `no-line-directives`, `warnings-as-errors` and `codegen` (the --codegen object; `source`
+    /// may then be left out if it has `wgsl`). -o, --out-dir, --reflection and --no-reflection
+    /// stay on the command line. For example:
     ///
     /// {"source": "import sk; ...", "source-name": "effects/glow.slang", "import": {"sk":
     /// "module sk; ..."}, "target": ["hlsl:sm_5_0", "wgsl"]}
@@ -47,10 +53,25 @@ struct Cli {
         conflicts_with_all = [
             "input", "targets", "include", "imports", "files", "module", "source_name", "defines",
             "entries", "matrix_layout", "optimization", "debug", "no_line_directives",
-            "warnings_as_errors",
+            "warnings_as_errors", "codegen",
         ]
     )]
     request: Option<PathBuf>,
+
+    /// Build blobs from the WGSL as the JSON object in FILE describes, into the `codegen` key of
+    /// the JSON output.
+    ///
+    /// Keys: `layout` (a GPUPipelineLayoutDescriptor with its bind group layouts inline, plus
+    /// `immediateSize`), `backends` (`spirv`, `dxil`, `metallib`), `entry-points`, `vertex` (per
+    /// vertex entry point: `fragments`, `fragment-inputs`, `depth-only`, `metal`),
+    /// `capabilities`, `subgroups`, `text` and `wgsl` (WGSL to use instead of the source's).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["output", "out_dir"])]
+    codegen: Option<PathBuf>,
+
+    /// The dxcompiler library (or a directory holding it) for DXIL, instead of the one beside
+    /// redslangc or in $REDSLANG_DXC.
+    #[arg(long, value_name = "PATH")]
+    dxc: Option<PathBuf>,
 
     /// Output target, repeatable: hlsl, wgsl, metal, spirv, glsl. Append `:PROFILE`
     /// for a profile, e.g. `hlsl:sm_5_0`.
@@ -181,7 +202,8 @@ impl FromStr for Mapping {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct JsonRequest {
-    source: String,
+    source: Option<String>,
+    codegen: Option<CodegenRequest>,
     source_name: Option<String>,
     module: Option<String>,
     #[serde(default)]
@@ -216,9 +238,10 @@ where
         .collect()
 }
 
-/// The source and the in-memory files it may import or include.
+/// The source and the in-memory files it may import or include; no source when a codegen
+/// request brings its own WGSL.
 struct Sources {
-    source: String,
+    source: Option<String>,
     module: Option<String>,
     source_name: String,
     imports: Vec<(String, String)>,
@@ -269,10 +292,43 @@ fn main() -> ExitCode {
 }
 
 fn run(mut cli: Cli) -> Result<u8, Failure> {
-    let sources = match cli.request.clone() {
+    let (sources, codegen) = match cli.request.clone() {
         Some(path) => read_request(&mut cli, &path)?,
-        None => read_sources(&cli)?,
+        None => (read_sources(&cli)?, read_codegen(&cli)?),
     };
+    let codegen = codegen
+        .map(|c| {
+            let (parse, request) = c.resolve(cli.dxc.clone()).map_err(Failure::usage)?;
+            Ok::<_, Failure>((c.wgsl, parse, request))
+        })
+        .transpose()?;
+    let generate = |wgsl: &str, parse, request| {
+        codegen::run(wgsl, parse, request).map_err(|e| Failure::usage(format!("codegen: {e}")))
+    };
+    if let Some((wgsl, parse, request)) = &codegen {
+        if cli.output.is_some() || cli.out_dir.is_some() {
+            return Err(Failure::usage(
+                "codegen output is JSON only; leave out -o and --out-dir",
+            ));
+        }
+        if wgsl.is_none() && !cli.targets.iter().any(|t| t.target == Target::Wgsl) {
+            cli.targets.push(TargetSpec::from(Target::Wgsl));
+        }
+        if sources.source.is_none() {
+            let wgsl = wgsl.as_deref().expect("read_request checked it");
+            let (value, ok) = generate(wgsl, parse, request)?;
+            let out = json!({
+                "ok": ok,
+                "reflection": null,
+                "diagnostics": "",
+                "messages": [],
+                "codegen": value,
+            });
+            print_json(&out)?;
+            return Ok(if ok { 0 } else { EXIT_COMPILE_ERROR });
+        }
+    }
+    let source = sources.source.expect("checked above");
     if cli.output.is_some() && cli.targets.len() > 1 {
         return Err(Failure::usage(
             "-o takes one target; use --out-dir for several",
@@ -287,7 +343,7 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
         }
     }
 
-    let mut request = Request::new(sources.source_name, sources.source)
+    let mut request = Request::new(sources.source_name, source)
         .matrix_layout(match cli.matrix_layout {
             Layout::RowMajor => MatrixLayout::RowMajor,
             Layout::ColumnMajor => MatrixLayout::ColumnMajor,
@@ -335,16 +391,31 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
     let result = compiler.compile(&request);
 
     if json_mode {
-        let (value, code) = match &result {
+        let (mut value, mut code) = match &result {
             Ok(output) => (json_success(&cli, output), 0),
             Err(Error::Compile(diagnostics)) => {
                 (json_failure(&cli, diagnostics), EXIT_COMPILE_ERROR)
             }
             Err(other) => return Err(other.to_string().into()),
         };
-        let mut stdout = std::io::stdout().lock();
-        serde_json::to_writer(&mut stdout, &value).map_err(|e| e.to_string())?;
-        writeln!(stdout).map_err(|e| e.to_string())?;
+        if let Some((wgsl, parse, request)) = &codegen {
+            let generated = match (&result, wgsl) {
+                (Ok(_), Some(wgsl)) => Some(generate(wgsl, parse, request)?),
+                (Ok(output), None) => output
+                    .get(Target::Wgsl)
+                    .and_then(|t| t.text())
+                    .map(|wgsl| generate(wgsl, parse, request))
+                    .transpose()?,
+                (Err(_), _) => None,
+            };
+            let (generated, ok) = generated.unwrap_or((Value::Null, code == 0));
+            if !ok {
+                value["ok"] = Value::Bool(false);
+                code = EXIT_COMPILE_ERROR;
+            }
+            value["codegen"] = generated;
+        }
+        print_json(&value)?;
         if let Ok(output) = &result {
             write_reflection(&cli, output)?;
         }
@@ -423,7 +494,7 @@ fn read_sources(cli: &Cli) -> Result<Sources, String> {
         })
         .collect::<Result<_, String>>()?;
     Ok(Sources {
-        source,
+        source: Some(source),
         module,
         source_name,
         imports,
@@ -431,8 +502,17 @@ fn read_sources(cli: &Cli) -> Result<Sources, String> {
     })
 }
 
+fn read_codegen(cli: &Cli) -> Result<Option<CodegenRequest>, Failure> {
+    let Some(path) = &cli.codegen else {
+        return Ok(None);
+    };
+    serde_json::from_str(&read_text(path)?)
+        .map(Some)
+        .map_err(|e| Failure::usage(format!("--codegen: {e}")))
+}
+
 /// Parses the --request JSON and moves its options into `cli`, which clap has checked are unset.
-fn read_request(cli: &mut Cli, path: &Path) -> Result<Sources, Failure> {
+fn read_request(cli: &mut Cli, path: &Path) -> Result<(Sources, Option<CodegenRequest>), Failure> {
     let text = if path == Path::new("-") {
         read_stdin()?
     } else {
@@ -440,6 +520,11 @@ fn read_request(cli: &mut Cli, path: &Path) -> Result<Sources, Failure> {
     };
     let r: JsonRequest =
         serde_json::from_str(&text).map_err(|e| Failure::usage(format!("--request: {e}")))?;
+    if r.source.is_none() && r.codegen.as_ref().is_none_or(|c| c.wgsl.is_none()) {
+        return Err(Failure::usage(
+            "--request: `source` is required unless `codegen` has `wgsl`",
+        ));
+    }
     if !r.target.is_empty() {
         cli.targets = r.target;
     }
@@ -452,7 +537,7 @@ fn read_request(cli: &mut Cli, path: &Path) -> Result<Sources, Failure> {
     cli.no_line_directives = r.no_line_directives;
     cli.warnings_as_errors = r.warnings_as_errors;
     let module = r.module.unwrap_or_else(|| "shader".into());
-    Ok(Sources {
+    let sources = Sources {
         source_name: r.source_name.unwrap_or_else(|| format!("{module}.slang")),
         module: Some(module),
         source: r.source,
@@ -462,7 +547,14 @@ fn read_request(cli: &mut Cli, path: &Path) -> Result<Sources, Failure> {
             .into_iter()
             .map(|(path, contents)| (path, contents.into_bytes()))
             .collect(),
-    })
+    };
+    Ok((sources, r.codegen))
+}
+
+fn print_json(value: &Value) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, value).map_err(|e| e.to_string())?;
+    writeln!(stdout).map_err(|e| e.to_string())
 }
 
 fn write_reflection(cli: &Cli, output: &Output) -> Result<(), String> {

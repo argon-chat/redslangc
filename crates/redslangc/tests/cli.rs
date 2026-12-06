@@ -371,6 +371,258 @@ fn concurrent_processes_write_their_own_outputs() {
     }
 }
 
+const BLOCKS: &str = r#"
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 tint : COLOR0; };
+struct Material { float4 tint; };
+ParameterBlock<Material> material;
+Texture2D albedo;
+SamplerState samp;
+[shader("vertex")] V vs(float2 p : POSITION) {
+    V o; o.pos = float4(p, 0, 1); o.uv = p; o.tint = material.tint; return o;
+}
+[shader("fragment")] float4 fs(V i) : SV_Target { return albedo.Sample(samp, i.uv) * i.tint; }
+[shader("fragment")] float4 fs_flat(V i) : SV_Target { return i.tint; }
+"#;
+
+fn blocks_layout() -> Value {
+    serde_json::json!({
+        "label": "blocks",
+        "bindGroupLayouts": [
+            {"label": "material", "entries": [
+                {"binding": 1, "visibility": 2, "sampler": {"type": "filtering"}},
+                {"binding": 0, "visibility": 2, "texture": {
+                    "sampleType": "float", "viewDimension": "2d", "multisampled": false,
+                }},
+            ]},
+            {"entries": [{"binding": 0, "visibility": 1, "buffer": {
+                "type": "uniform", "hasDynamicOffset": false, "minBindingSize": 16,
+            }}]},
+        ],
+    })
+}
+
+fn codegen(request: &Value, args: &[&str]) -> (Output, Value) {
+    let out = run_with_stdin(&[&["--request", "-"], args].concat(), &request.to_string());
+    let v = if out.status.code() == Some(2) {
+        Value::Null
+    } else {
+        json(&out)
+    };
+    (out, v)
+}
+
+#[test]
+fn codegen_builds_blobs_per_entry_point() {
+    let request = serde_json::json!({
+        "source": BLOCKS,
+        "codegen": {
+            "layout": blocks_layout(),
+            "vertex": {"vs": {
+                "fragments": ["fs", "fs_flat"],
+                "depth-only": true,
+                "metal": [{"buffers": [{"arrayStride": 8, "attributes": [
+                    {"format": "float32x2", "offset": 0, "shaderLocation": 0},
+                ]}]}],
+            }},
+        },
+    });
+    let (out, v) = codegen(&request, &[]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert!(v["wgsl"].as_str().unwrap().contains("@vertex"));
+    let codegen = &v["codegen"];
+    assert_eq!(codegen["ok"], true);
+    assert_eq!(
+        codegen["layout"]["bindGroupLayouts"][0]["entries"][0]["binding"],
+        0
+    );
+    let names: Vec<&str> = codegen["entry-points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["vs", "fs", "fs_flat"]);
+    let vs = &codegen["entry-points"][0];
+    assert_eq!(vs["spirv"][0]["function"], "vs");
+    assert!(
+        vs["spirv"][0]["code"]
+            .as_str()
+            .unwrap()
+            .starts_with("AwIjBw")
+    );
+    if codegen["unavailable"].get("dxil").is_none() {
+        let keys: Vec<&Value> = vs["dxil"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| &b["fragment-inputs"])
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+        assert!(vs["dxil"][0]["code"].as_str().unwrap().starts_with("RFhCQ"));
+    }
+    if codegen["unavailable"].get("metallib").is_none() {
+        assert_eq!(vs["metallib"][0]["buffers"][0]["arrayStride"], 8);
+    }
+}
+
+#[test]
+fn codegen_echoes_the_layout_and_its_hash() {
+    let run = |layout: Value| {
+        let request = serde_json::json!({"source": BLOCKS, "codegen": {
+            "layout": layout, "backends": ["spirv"],
+        }});
+        let (out, v) = codegen(&request, &[]);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        v["codegen"].clone()
+    };
+    let given = run(blocks_layout());
+    let mut reordered = blocks_layout();
+    reordered["bindGroupLayouts"][0]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let reordered = run(reordered);
+    assert_eq!(given["layout"], reordered["layout"]);
+    assert_eq!(given["layout-hash"], reordered["layout-hash"]);
+    let mut grown = blocks_layout();
+    grown["bindGroupLayouts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(null));
+    grown["bindGroupLayouts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"entries": [
+            {"binding": 0, "visibility": 1, "buffer": {"type": "uniform"}},
+        ]}));
+    let grown = run(grown);
+    assert_eq!(grown["layout"]["bindGroupLayouts"][2], Value::Null);
+    assert_ne!(given["layout-hash"], grown["layout-hash"]);
+}
+
+#[test]
+fn codegen_takes_wgsl_without_a_source() {
+    let request = serde_json::json!({
+        "codegen": {
+            "wgsl": "@group(0) @binding(3) var<storage, read_write> data: array<u32, 4>;
+                     @compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
+                         data[i] = i;
+                     }",
+            "layout": {"bindGroupLayouts": [{"entries": [
+                {"binding": 3, "visibility": 4, "buffer": {"type": "storage"}},
+            ]}]},
+            "backends": ["spirv"],
+        },
+    });
+    let (out, v) = codegen(&request, &[]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert!(v.get("wgsl").is_none());
+    let main = &v["codegen"]["entry-points"][0];
+    assert_eq!(main["workgroup-size"], serde_json::json!([4, 1, 1]));
+    assert_eq!(main["spirv"].as_array().unwrap().len(), 1);
+    assert!(main.get("dxil").is_none());
+}
+
+#[test]
+fn codegen_fails_on_a_layout_without_a_used_binding() {
+    let mut layout = blocks_layout();
+    layout["bindGroupLayouts"][1] = Value::Null;
+    let request = serde_json::json!({"source": BLOCKS, "codegen": {"layout": layout}});
+    let (out, v) = codegen(&request, &[]);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["codegen"]["ok"], false);
+    assert!(v["codegen"]["error"].is_string());
+}
+
+#[test]
+fn malformed_codegen_requests_are_usage_errors() {
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut request = serde_json::json!({"source": BLOCKS, "codegen": {
+            "layout": blocks_layout(),
+        }});
+        change(&mut request["codegen"]);
+        codegen(&request, &[]).0.status.code()
+    };
+    assert_eq!(with(&|_| {}), Some(0));
+    assert_eq!(
+        with(
+            &|c| c["layout"]["bindGroupLayouts"][1]["entries"][0]["buffer"]["hasDynamicOffsets"] =
+                true.into()
+        ),
+        Some(2)
+    );
+    assert_eq!(with(&|c| c["layout"]["immediatesize"] = 16.into()), Some(2));
+    assert_eq!(
+        with(&|c| c["entry-points"] = serde_json::json!(["nowhere"])),
+        Some(2)
+    );
+    assert_eq!(
+        with(&|c| c["vertex"] = serde_json::json!({"fs": {"depth-only": true}})),
+        Some(2)
+    );
+    assert_eq!(
+        with(
+            &|c| c["vertex"] = serde_json::json!({"vs": {"metal": [{"buffers": [
+                {"arrayStride": 8, "attributes": [
+                    {"format": "vec2", "offset": 0, "shaderLocation": 0},
+                ]},
+            ]}]}})
+        ),
+        Some(2)
+    );
+}
+
+#[test]
+fn dxc_comes_from_beside_the_program_or_where_it_is_named() {
+    let request = serde_json::json!({"source": BLOCKS, "codegen": {
+        "layout": blocks_layout(), "backends": ["dxil"],
+    }});
+    let missing = std::env::temp_dir().join("redslangc-no-dxcompiler-here");
+    let dxil = |out: Output| {
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        let available = v["codegen"]["unavailable"].get("dxil").is_none();
+        let blobs = v["codegen"]["entry-points"][0]["dxil"]
+            .as_array()
+            .unwrap()
+            .len();
+        (available, blobs)
+    };
+    let named = dxil(run_with_stdin(
+        &["--request", "-", "--dxc", missing.to_str().unwrap()],
+        &request.to_string(),
+    ));
+    assert_eq!(named, (false, 0));
+    let from_env = dxil(pipe(
+        redslangc()
+            .args(["--request", "-"])
+            .env("REDSLANG_DXC", &missing),
+        &request.to_string(),
+    ));
+    assert_eq!(from_env, (false, 0));
+
+    let (_, default) = codegen(&request, &[]);
+    if default["codegen"]["unavailable"].get("dxil").is_some() {
+        return;
+    }
+    let real = redslang_dxc();
+    let given = dxil(run_with_stdin(
+        &["--request", "-", "--dxc", real.to_str().unwrap()],
+        &request.to_string(),
+    ));
+    assert!(given.0 && given.1 > 0, "{given:?}");
+}
+
+/// The dxcompiler the library finds on its own in a debug build.
+fn redslang_dxc() -> PathBuf {
+    redslang::codegen::Dxc::search_paths()
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap()
+}
+
 #[test]
 fn json_mode_on_a_file_uses_its_path_and_stem() {
     let tmp = TempDir::new("stem");

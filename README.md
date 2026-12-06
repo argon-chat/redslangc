@@ -21,10 +21,15 @@ cargo install --locked redslangc
 ```
 
 or download a binary from the [releases](https://github.com/argon-chat/redslangc/releases)
-(Windows x86_64, Linux x86_64, macOS arm64 and x86_64). The binaries are self-contained.
+(Windows x86_64, Linux x86_64 and arm64, macOS arm64 and x86_64). The binaries are self-contained,
+except that the Windows x86_64 and Linux x86_64 archives carry DXC's `dxcompiler` library next to
+`redslangc` for [backend code](#backend-code). The Linux one needs glibc 2.38 or newer; on an
+older system everything but DXIL still works.
 
 Building needs a C++17 compiler for the small shim between Rust and Slang's C++ API. The first
-build downloads a prebuilt static Slang (see [Slang](#slang)).
+build downloads a prebuilt static Slang (see [Slang](#slang)). A release build such as
+`cargo install` looks for `dxcompiler` only beside the program or where `--dxc` or
+`REDSLANG_DXC` points; copy it from `$CARGO_HOME/redslang/dxc-*` next to `redslangc` to get DXIL.
 
 ## Command line
 
@@ -93,11 +98,137 @@ Files added with `module` or `file` take precedence over a file with the same re
 any directory Slang searches, and are named by that path in `#line` directives and diagnostics;
 everything else is read from disk through the search paths.
 
+## Backend code
+
+`redslang::codegen` (cargo feature `codegen`, which `redslangc` turns on) turns WGSL into the code
+a wgpu backend would build from it, ahead of time: SPIR-V for Vulkan, DXIL for DX12 and metallib
+for Metal, one blob per entry point, ready for wgpu's passthrough shader modules. The WGSL is
+parsed and validated by naga **31.0.1** and translated with the options and binding maps
+wgpu-hal 31.0.1 derives from a pipeline layout, so a blob binds like the WGSL module it replaces.
+Every override keeps its default value.
+
+The tests build each case from the WGSL and from the blobs on a real device and compare the
+pixels and buffers. They also compare the generated HLSL with the HLSL wgpu-hal's DX12 backend
+writes, byte for byte. Metal is compared the same way, at the device's MSL version, because
+wgpu-hal writes MSL for the device it runs on. The Vulkan binding maps are compared with
+wgpu-hal's, but not the SPIR-V: wgpu-hal does not log it, and its writer options depend on the
+device. The fixed SPIR-V target matches wgpu-hal's options for a device of the matching Vulkan
+version without robustness features, except that `LABEL_VARYINGS` (debug names, which wgpu-hal
+turns off on Qualcomm) is off, and the capabilities wgpu-hal adds for device properties rather
+than features (`Int8` and the `DotProduct` set) are left out, so naga polyfills packed dot
+products. `StorageImageWriteWithoutFormat` (for `bgra8unorm` storage textures) is not allowed
+either; such a shader gets no SPIR-V blob.
+
+On the command line it is the `codegen` key of a request (or `--codegen FILE` next to a Slang
+source). Its WGSL is the Slang source compiled to WGSL in the same run, or `codegen.wgsl`, in
+which case `source` may be left out:
+
+```
+redslangc --request shaders.json
+```
+
+```json
+{"source": "...", "codegen": {
+  "layout": {"bindGroupLayouts": [
+    {"entries": [{"binding": 0, "visibility": 2, "texture": {"sampleType": "float"}},
+                 {"binding": 1, "visibility": 2, "sampler": {"type": "filtering"}}]},
+    null,
+    {"entries": [{"binding": 0, "visibility": 3, "buffer": {"hasDynamicOffset": true}}]}
+  ], "immediateSize": 0},
+  "vertex": {"vmain": {
+    "fragments": ["fmain"],
+    "metal": [{"buffers": [{"arrayStride": 8, "attributes": [
+      {"format": "float32x2", "offset": 0, "shaderLocation": 0}]}]}]
+  }}
+}}
+```
+
+Objects that mirror a WebGPU dictionary keep its camelCase names; redslangc's own keys are
+kebab-case. Unknown keys are errors.
+
+| key | meaning |
+| --- | --- |
+| `layout` | the pipeline layout: WebGPU's `GPUPipelineLayoutDescriptor` with the bind group layout descriptors in place (`null` for an empty group), plus wgpu's `immediateSize`, `count`, `externalTexture` and `accelerationStructure`. Fields the blobs do not depend on (`label`, `minBindingSize`, `sampleType`, `viewDimension`, `multisampled`, `format`, the sampler `type`) are accepted and ignored |
+| `backends` | any of `spirv`, `dxil`, `metallib`; all by default |
+| `entry-points` | entry points to build; all by default |
+| `capabilities` | naga validator capabilities by name (`"SHADER_FLOAT64"`), added to naga's defaults |
+| `subgroups` | `true` blanks `enable subgroups;` and grants `SUBGROUP` (add `SUBGROUP_BARRIER` to `capabilities` for barriers); without it the directive is a parse error, as in naga. SPIR-V is then 1.3, which every Vulkan device wgpu offers subgroups on accepts |
+| `vertex` | per vertex entry point: `fragments` and `fragment-inputs` (location sets) it is paired with, `depth-only` for a pipeline without a fragment stage, and `metal`, a list of `{"buffers": [GPUVertexBufferLayout or null], "points"}` |
+| `text` | also return the HLSL and MSL each blob was built from, for debugging |
+
+DX12 needs one vertex blob per set of locations the fragment stage reads, and Metal one per
+vertex buffer layout and point topology, so a vertex entry point gets a blob for each variant
+`vertex` names. Without it, DX12 gets one blob per input set of the module's fragment entry
+points and Metal one for no vertex buffers. A Metal vertex buffer without attributes counts as
+an empty slot, as wgpu treats it. A fragment entry point with conservative depth gets a DX12
+blob for single-sampled and one for multisampled targets.
+
+The output has a `codegen` key:
+
+```
+{"ok": true, "naga": "31.0.1", "binding-scheme": 1, "pipeline-constants": "defaults",
+ "layout": {"bindGroupLayouts": [...], "immediateSize": 0},
+ "layout-hash": "24b540d4...",
+ "capabilities": ["MULTISAMPLED_SHADING", "CUBE_ARRAY_TEXTURES"],
+ "targets": {
+   "spirv": {"version": "1.0", "capabilities": ["DerivativeControl", ...],
+             "index-bounds-checks": "restrict", "buffer-bounds-checks": "restrict",
+             "image-load-bounds-checks": "restrict", "binding-array-bounds-checks": "unchecked",
+             "zero-initialize-workgroup-memory": "polyfill", "storage-input-output-16": false,
+             "label-varyings": false, "force-point-size": true, "force-loop-bounding": true,
+             "int-div-checks": true},
+   "dxil": {"shader-model": "6.0", "16-bit-types": false,
+            "arguments": ["-HV", "2018", "-no-warnings", "-Ges"], "restrict-indexing": true,
+            "zero-initialize-workgroup-memory": true, "force-loop-bounding": true,
+            "dxc": "1.9 (5512 commits, 01b62ad4)"},
+   "metallib": {"msl": "2.4", "macos": "12.0", "arguments": ["-sdk", "macosx", "metal", ...],
+                "index-bounds-checks": "restrict", ..., "zero-initialize-workgroup-memory": true,
+                "force-loop-bounding": true, "int-div-checks": true, "vertex-pulling": true}},
+ "unavailable": {"metallib": "..."},
+ "entry-points": [
+   {"name": "vmain", "stage": "vertex", "workgroup-size": null,
+    "spirv": [{"function": "vmain", "code": "<base64>"}],
+    "dxil": [{"function": "vmain", "fragment-inputs": [0], "code": "<base64>"}],
+    "metallib": [{"function": "vmain", "buffers": [...], "points": false, "code": "<base64>"}],
+    "no-blob": []},
+   {"name": "cs", "stage": "compute", "workgroup-size": [64, 1, 1], ...,
+    "no-blob": [{"backend": "metallib", "reason": "workgroup-memory", "message": "..."}]}]}
+```
+
+A blob is valid only with exactly the layout it was built for: the DX12 registers, the Vulkan
+bindings and the Metal slots all follow from the whole layout, so a change in an unrelated group
+can move them. `layout` echoes it with each group's entries sorted, and `layout-hash` is a
+sha256 of that; key a cache of blobs by the layout hash, the naga version and `binding-scheme`,
+which changes whenever the binding maps do. `function` in a blob is the entry point's name in
+it, which naga renames where a backend reserves it (`main` in MSL).
+
+A backend this machine cannot build for is listed in `unavailable`. A blob that could not be
+built is listed in its entry point's `no-blob`, with its key, a `reason` (`failed`,
+`unsupported-stage` for task, mesh and ray tracing stages, and for Metal, where wgpu gives a
+passthrough module neither workgroup memory nor buffer sizes, `workgroup-memory`,
+`runtime-sized-array` and `buffer-sizes`) and a `message`; the other blobs are still built. A
+layout that does not cover what an entry point uses, or the WGSL failing to parse or validate,
+sets `ok` to `false` with an `error` and redslangc exits with 1. A request naming an entry point
+the shader does not have, or a malformed one, exits with 2.
+
+DXIL is compiled by DXC, loaded at run time: from `--dxc PATH` or `$REDSLANG_DXC` (the library
+or a directory holding it) when given, else from beside the program (and, in debug builds, from
+where the build downloaded it). With the `codegen` feature, `build.rs` downloads Microsoft's
+official release (v1.9.2609, checked by sha256) for `x86_64-pc-windows-msvc`,
+`aarch64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`, the only targets it ships binaries
+for. If the download fails, the build warns and DXIL is unavailable at run time;
+`REDSLANG_DXC_DIR` names a directory holding another `dxcompiler.dll` or `libdxcompiler.so`
+instead, and `REDSLANG_DXC_DIR=none` skips DXC. Microsoft's `libdxcompiler.so` needs glibc 2.38
+or newer (Ubuntu 24.04, Debian 13); on older systems DXIL is unavailable with the loader's
+message. DXC validates and signs the DXIL itself, so `dxil.dll` is never loaded. Metallib needs
+macOS with Xcode's `metal` tool.
+
 ## Targets and platforms
 
 HLSL, WGSL, Metal and GLSL are generated by Slang itself. SPIR-V is generated too, but is not run
-through spirv-opt: that lives in `slang-glslang`, which the static build leaves out. DXIL, DXBC
-and SPIR-V assembly need external tools and are not available.
+through spirv-opt: that lives in `slang-glslang`, which the static build leaves out. Slang's own
+DXIL, DXBC and SPIR-V assembly targets need external tools and are not available; DXIL and
+metallib come from [backend code](#backend-code) instead.
 
 Prebuilt Slang libraries exist for `x86_64-pc-windows-msvc` (both the static and the dynamic C
 runtime, picked by `+crt-static`), `x86_64-unknown-linux-gnu` (built on Ubuntu 22.04, so glibc
@@ -136,4 +267,6 @@ To move to a new Slang release:
 
 MIT for the code in this repository. Release binaries and the prebuilt archives contain Slang
 (Apache-2.0 WITH LLVM-exception) and the libraries it builds with; their licenses are included
-in `licenses/`.
+in `licenses/`. The `dxcompiler` library in the Windows and Linux x86_64 archives is Microsoft's
+unmodified DXC release, with the licenses that come with it and the release notes holding their
+licence table in `licenses/dxc/`.

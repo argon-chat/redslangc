@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-06)
 
 - `redslang::codegen` (cargo feature `codegen`) and the `codegen` request key build SPIR-V,
   DXIL and metallib per entry point from WGSL, with the naga 31.0.1 options and binding maps

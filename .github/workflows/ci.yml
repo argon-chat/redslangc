@@ -41,24 +41,35 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `require`: what the runner has, so the codegen tests fail instead of skipping without
+        # it. dxc: Microsoft's dxcompiler (Windows and Linux x86_64 only); vulkan: lavapipe,
+        # installed below; metal: the runner's Metal device and Xcode's `metal`.
         include:
           - name: windows-x86_64
             os: windows-2025
+            require: dxc
           - name: windows-x86_64 static CRT
             os: windows-2025
             rustflags: -C target-feature=+crt-static
+            require: dxc
           - name: linux-x86_64
             os: ubuntu-24.04
+            require: dxc,vulkan
           - name: linux-aarch64
             os: ubuntu-24.04-arm
+            require: vulkan
           - name: macos-aarch64
             os: macos-15
+            require: metal
           - name: macos-x86_64
             os: macos-15-intel
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      REDSLANG_REQUIRE_BACKENDS: ${{ matrix.require }}
     steps:
       - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
         with:
@@ -75,7 +86,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # Builds the way docs.rs does: DOCS_RS makes build.rs skip the download and the shim.
-      - run: cargo doc --no-deps --locked -p redslang
+      - run: cargo doc --no-deps --locked -p redslang --features codegen
         env:
           DOCS_RS: "1"
           RUSTDOCFLAGS: -D warnings
@@ -84,7 +95,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.87
       - run: cargo check --locked --workspace
         env:
           DOCS_RS: "1"

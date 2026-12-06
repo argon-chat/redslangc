@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- `redslang::codegen` (cargo feature `codegen`) and the `codegen` request key build SPIR-V,
+  DXIL and metallib per entry point from WGSL, with the naga 31.0.1 options and binding maps
+  wgpu-hal 31.0.1 uses, for wgpu's passthrough shader modules. The output echoes the layout
+  with its hash, and names the naga version, the binding scheme and the fixed targets (SPIR-V
+  1.0, or 1.3 with subgroups; shader model 6.0; MSL 2.4 for macOS 12).
+- DX12 vertex blobs per fragment input set and Metal vertex blobs per vertex buffer layout;
+  blobs a backend cannot build are listed with a reason instead of failing the request.
+- `redslangc --codegen FILE` reads the `codegen` object from a file, and `--dxc PATH` (or
+  `REDSLANG_DXC`) names the `dxcompiler` library to use.
+- DXC v1.9.2609 from Microsoft's release is downloaded at build time for Windows x86_64 and
+  arm64 and Linux x86_64 and loaded at run time; the Windows and Linux x86_64 release archives
+  carry `dxcompiler` and its licenses. Microsoft's `libdxcompiler.so` needs glibc 2.38 or
+  newer, so on older Linux systems DXIL is unavailable. `REDSLANG_DXC_DIR=none` builds without
+  DXC, and a failed download only warns.
+- The minimum Rust version is 1.87, as naga 31 needs.
+
 ## 0.1.2 (2026-11-30)
 
 - Prebuilt Slang and release binaries for Linux arm64 (`aarch64-unknown-linux-gnu`), built

@@ -15,6 +15,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Put Microsoft's dxcompiler (and its licence files) beside redslangc in the Windows x86_64 and
+  # Linux x86_64 archives. With "false", those archives report DXIL unavailable until the user
+  # points --dxc or REDSLANG_DXC at a dxcompiler of their own.
+  BUNDLE_DXC: "true"
 
 jobs:
   build:
@@ -55,6 +59,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           PREBUILT: ${{ matrix.prebuilt }}
+          DXC_LINUX_URL: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/linux_dxc_2026_09_28.x86_x64.tar.gz
+          DXC_LINUX_SHA256: 96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1
         run: |
           name="redslangc-$GITHUB_REF_NAME-$TARGET"
           mkdir -p "$name"
@@ -63,6 +69,18 @@ jobs:
           cp "target/release/$exe" LICENSE README.md CHANGELOG.md "$name/"
           licenses=$(ls -d "$HOME"/.cargo/redslang/slang-*-"$PREBUILT"-*/licenses | head -n 1)
           cp -r "$licenses" "$name/licenses"
+          # DXC has official binaries for these targets only; redslangc loads it from beside itself.
+          dxc=$(ls -d "$HOME"/.cargo/redslang/dxc-*-"$TARGET"-* 2>/dev/null | head -n 1)
+          if [ "$BUNDLE_DXC" = true ] && [ -n "$dxc" ]; then
+            cp "$dxc"/*dxcompiler.* "$name/"
+            cp -r "$dxc/licenses" "$name/licenses/dxc"
+            if [ ! -f "$name/licenses/dxc/ReleaseNotes.md" ]; then
+              # The Windows zip has no release notes; the licence table is in the Linux archive's.
+              curl -sSfL -o dxc-linux.tar.gz "$DXC_LINUX_URL"
+              echo "$DXC_LINUX_SHA256  dxc-linux.tar.gz" | sha256sum -c -
+              tar -xzf dxc-linux.tar.gz -C "$name/licenses/dxc" ./ReleaseNotes.md
+            fi
+          fi
           if [ "$RUNNER_OS" = Windows ]; then
             7z a -tzip "$name.zip" "$name" >/dev/null
             echo "ASSET=$name.zip" >> "$GITHUB_ENV"

@@ -12,7 +12,7 @@ keywords = ["slang", "shader", "wgsl", "hlsl", "cli"]
 categories = ["graphics", "game-development", "command-line-utilities"]
 
 [dependencies]
-redslang.workspace = true
+redslang = { workspace = true, features = ["codegen"] }
 clap = { version = "4", features = ["derive", "string"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

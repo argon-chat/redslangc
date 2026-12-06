@@ -96,13 +96,14 @@ fn gpu(backends: wgpu::Backends, name: &str) -> Option<Gpu> {
         | wgpu::Features::IMMEDIATES
         | wgpu::Features::TEXTURE_BINDING_ARRAY
         | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: adapter.features() & wanted,
         required_limits: adapter.limits(),
         ..Default::default()
-    }))
-    .ok()?;
-    Some(Gpu { device, queue })
+    })) {
+        Ok((device, queue)) => Some(Gpu { device, queue }),
+        Err(e) => skip(name, &format!("no {name} device: {e}")),
+    }
 }
 
 #[derive(Clone, Copy)]

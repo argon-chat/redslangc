@@ -70,7 +70,7 @@ jobs:
           licenses=$(ls -d "$HOME"/.cargo/redslang/slang-*-"$PREBUILT"-*/licenses | head -n 1)
           cp -r "$licenses" "$name/licenses"
           # DXC has official binaries for these targets only; redslangc loads it from beside itself.
-          dxc=$(ls -d "$HOME"/.cargo/redslang/dxc-*-"$TARGET"-* 2>/dev/null | head -n 1)
+          dxc=$(ls -d "$HOME"/.cargo/redslang/dxc-*-"$TARGET"-* 2>/dev/null | head -n 1 || true)
           if [ "$BUNDLE_DXC" = true ] && [ -n "$dxc" ]; then
             cp "$dxc"/*dxcompiler.* "$name/"
             cp -r "$dxc/licenses" "$name/licenses/dxc"

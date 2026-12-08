@@ -7,7 +7,13 @@ use crate::diagnostics::Diagnostics;
 #[non_exhaustive]
 pub enum Error {
     /// The shader failed to compile; the diagnostics say why.
-    Compile(Diagnostics),
+    Compile {
+        /// What Slang said.
+        diagnostics: Diagnostics,
+        /// As [`Output::declarations`](crate::Output::declarations), when the modules loaded before the
+        /// compile failed.
+        declarations: Option<String>,
+    },
     /// A request cannot be passed to Slang: an interior NUL, an unknown profile, no targets.
     InvalidInput(String),
     /// A Slang call failed for a reason unrelated to the shader.
@@ -24,17 +30,17 @@ pub enum Error {
 impl Error {
     /// True for [`Error::Compile`], an error in the shader rather than in the tooling.
     pub fn is_compile_error(&self) -> bool {
-        matches!(self, Error::Compile(_))
+        matches!(self, Error::Compile { .. })
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Compile(diagnostics) if diagnostics.raw.trim().is_empty() => {
+            Error::Compile { diagnostics, .. } if diagnostics.raw.trim().is_empty() => {
                 f.write_str("shader compilation failed without diagnostics")
             }
-            Error::Compile(diagnostics) => {
+            Error::Compile { diagnostics, .. } => {
                 write!(
                     f,
                     "shader compilation failed:\n{}",

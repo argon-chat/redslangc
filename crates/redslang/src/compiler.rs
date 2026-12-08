@@ -51,6 +51,9 @@ pub struct Output {
     pub targets: Vec<TargetOutput>,
     /// Warnings and notes; a failed compile reports through [`Error::Compile`] instead.
     pub diagnostics: Diagnostics,
+    /// What the loaded modules declare, as JSON, when requested with
+    /// [`Request::declarations`]: `{"modules": [{"name", "file", "declarations": [...]}]}`.
+    pub declarations: Option<String>,
 }
 
 impl Output {
@@ -141,6 +144,8 @@ impl Compiler {
                 stage: entry.stage.map_or(0, |s| s.slang_stage()),
             })
             .collect();
+        let interfaces: Vec<*const c_char> =
+            strings.interfaces.iter().map(|s| s.as_ptr()).collect();
 
         let mut resolver = Resolver::new(&request.files);
         let raw = sys::RsRequest {
@@ -166,6 +171,9 @@ impl Compiler {
             line_directives: request.line_directives.into(),
             reflection: request.reflection.into(),
             warnings_as_errors: request.warnings_as_errors.into(),
+            declarations: request.declarations.into(),
+            interfaces: interfaces.as_ptr(),
+            interface_count: interfaces.len(),
             read: read_callback,
             read_user: (&raw mut resolver).cast(),
         };
@@ -175,6 +183,7 @@ impl Compiler {
             code: vec![None; targets.len()],
             reflection: vec![None; targets.len()],
             messages: Vec::new(),
+            declarations: None,
         };
         // SAFETY: every pointer in `raw` borrows from locals that outlive the call; the shim
         // invokes `read_callback` and `sink_callback` only during it, with the user pointers we pass.
@@ -206,7 +215,10 @@ impl Compiler {
                         ));
                     }
                 }
-                return Err(Error::Compile(Diagnostics::parse(raw)));
+                return Err(Error::Compile {
+                    diagnostics: Diagnostics::parse(raw),
+                    declarations: collected.declarations,
+                });
             }
             sys::RS_INVALID => {
                 let (index, _) = collected.messages.first().cloned().unwrap_or_default();
@@ -252,6 +264,7 @@ impl Compiler {
         Ok(Output {
             targets: outputs,
             diagnostics: Diagnostics::parse(collected.diagnostics),
+            declarations: collected.declarations,
         })
     }
 }
@@ -261,6 +274,7 @@ struct Collected {
     code: Vec<Option<Vec<u8>>>,
     reflection: Vec<Option<Vec<u8>>>,
     messages: Vec<(usize, String)>,
+    declarations: Option<String>,
 }
 
 unsafe extern "C" fn read_callback(
@@ -320,6 +334,9 @@ unsafe extern "C" fn sink_callback(
         sys::RS_MESSAGE => collected
             .messages
             .push((index, String::from_utf8_lossy(bytes).into_owned())),
+        sys::RS_DECLARATIONS => {
+            collected.declarations = Some(String::from_utf8_lossy(bytes).into_owned());
+        }
         _ => {}
     }
 }
@@ -350,6 +367,7 @@ struct Strings {
     search_paths: Vec<CString>,
     defines: Vec<(CString, CString)>,
     entry_points: Vec<CString>,
+    interfaces: Vec<CString>,
 }
 
 impl Strings {
@@ -388,6 +406,11 @@ impl Strings {
                 .entry_points
                 .iter()
                 .map(|e| c("entry point", &e.name))
+                .collect::<Result<_, _>>()?,
+            interfaces: request
+                .interfaces
+                .iter()
+                .map(|i| c("interface", i))
                 .collect::<Result<_, _>>()?,
         })
     }

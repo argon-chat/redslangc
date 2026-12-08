@@ -80,7 +80,7 @@ match compiler.compile(&request) {
         let hlsl = output.get(Target::Hlsl).unwrap().text().unwrap();
         let reflection = output.targets[0].reflection.as_deref();
     }
-    Err(Error::Compile(diagnostics)) => {
+    Err(Error::Compile { diagnostics, .. }) => {
         for d in &diagnostics.items {
             eprintln!("{:?}:{:?}: {}", d.file, d.line, d.message);
         }
@@ -240,6 +240,47 @@ bytes, as wgpu counts it) cover the functions it calls. `samples` follows textur
 through function arguments. The module is parsed but not validated, so a build can say in its own
 words what is wrong with what it declares; WGSL naga cannot parse gives `{"ok": false, "error"}`.
 
+### Declarations
+
+`--declarations` (`"declarations": true`) adds what every loaded module declares, and where, for
+a build that reads a shader's own declarations without parsing Slang:
+
+```
+{"modules": [{"name": "shader", "file": "shader.slang", "declarations": [
+  {"kind": "struct", "name": "Blur", "file": "shader.slang", "line": 13, "column": 12,
+   "userAttribs": [{"name": "Workgroup", "arguments": [4, 4, 1]}], "conforms": ["IKernel"],
+   "children": [{"kind": "variable", "name": "radius", "type": "float", ...}, ...]},
+  {"kind": "func", "name": "kernel", "line": 24, "column": 10,
+   "children": [{"kind": "variable", "name": "id", "type": "vector<uint,3>", ...}]}]}]}
+```
+
+A declaration's `kind` is `struct`, `func`, `variable`, `namespace`, `generic`, `enum` or `module`;
+`file`, `line` and `column` point at its name. `userAttribs` are the user-defined attributes, with
+their arguments evaluated; built-in ones, whatever name a module gives them, are not listed. A
+variable's `type` is the full name through `typedef`s and `typealias`es, and a function's
+children are its parameters. `--interface NAME` (`"interface": [...]`), repeatable, lists under a
+struct's `conforms` the named interfaces it implements. A compile that fails after its modules
+load still has them, beside its diagnostics.
+
+### Attribute aliases
+
+A module can give a built-in attribute a name of its own with `attribute_syntax`, and its
+importers use that name as they would the built-in one. One name can stand for a built-in
+attribute on functions and a user-defined one (a `struct NameAttribute`) on structs: Slang takes
+the declaration that applies to what the attribute is written on.
+
+```
+public __attributeTarget(FuncDecl) attribute_syntax [Stage(stage : string)] : EntryPointAttribute;
+public __attributeTarget(FuncDecl) attribute_syntax [Workgroup(x : int, y : int = 1, z : int = 1)] : NumThreadsAttribute;
+[__AttributeUsage(_AttributeTargets.Struct)] public struct WorkgroupAttribute { public int x; public int y = 1; public int z = 1; };
+public __attributeTarget(VarDeclBase) attribute_syntax [Texels(format : string)] : WGSLFormatAttribute;
+```
+
+`[Stage("compute")] [Workgroup(8, 8)]` on a function makes it a compute entry point, and
+`[Workgroup(8, 8)]` on a struct is a user attribute the declarations list. `WGSLFormatAttribute`
+(and the built-in `[wgsl_format]`) takes a texel format as WGSL names it (`rgba8unorm`), where
+`[format]` takes Slang's (`rgba8`).
+
 DXIL is compiled by DXC, loaded at run time: from `--dxc PATH` or `$REDSLANG_DXC` (the library
 or a directory holding it) when given, else from beside the program (and, in debug builds, from
 where the build downloaded it). With the `codegen` feature, `build.rs` downloads Microsoft's
@@ -268,9 +309,9 @@ anything else, build Slang yourself as described below.
 
 The pinned version is Slang **2026.23.1** with the patches in `patches/slang`.
 `crates/redslang/build.rs` downloads `slang-2026.23.1-<target>.tar.gz` from this repository's
-[`slang-v2026.23.1` release](https://github.com/argon-chat/redslangc/releases/tag/slang-v2026.23.1),
-checks it against the sha256 in its `PREBUILT` table and unpacks it into `$CARGO_HOME/redslang`
-(`REDSLANG_CACHE_DIR` overrides the location). Nothing is downloaded on docs.rs.
+`slang-v2026.23.1-<hash of the patches>` release, checks it against the sha256 in its `PREBUILT`
+table and unpacks it into `$CARGO_HOME/redslang` (`REDSLANG_CACHE_DIR` overrides the location).
+Nothing is downloaded on docs.rs.
 
 The patches make the WGSL backend write what naga accepts: `acceleration_structure` and
 `ray_query`, `RayQuery` methods as naga's ray query builtins, and the `enable` directives these
@@ -278,7 +319,10 @@ and `binding_array` need (`wgpu_ray_query`, `wgpu_binding_array`). Tint rejects 
 directives, so WGSL that uses resource arrays or ray queries is for naga only. A `RayQuery`
 must be a local variable, and arrays of acceleration structures are refused until naga can
 index them. A module function can ask for any other directive with Slang's
-`__wgsl_extension(name)` modifier; every shader that calls it gets `enable name;`. Each patch
+`__wgsl_extension(name)` modifier; every shader that calls it gets `enable name;`. Other patches
+make [attribute aliases](#attribute-aliases) work per target and with WGSL's texel format names,
+say where a storage texture WGSL cannot read and write is declared, and add a texture's `shadow`
+flag to the reflection JSON. Each patch
 starts with a description of what it changes, the archives carry them under
 `licenses/slang-patches`, and their `VERSION` (like `redslangc --version`) reads
 `2026.23.1+redslang.<hash of the patches>`.
@@ -299,7 +343,8 @@ To move to a new Slang release:
 1. Rebase `patches/slang` onto the new tag (apply them to a checkout, fix what does not apply,
    `git format-patch` them back) and drop the ones upstream has taken.
 2. Run the [slang prebuilt](https://github.com/argon-chat/redslangc/actions/workflows/slang.yml)
-   workflow with the new tag. It builds every platform and publishes the `slang-<tag>` release.
+   workflow with the new tag. It builds every platform and publishes the
+   `slang-<tag>-<hash of the patches>` release; a changed patch set gets a release of its own.
 3. Update `SLANG_VERSION`, `RELEASE_URL` and the `PREBUILT` hashes in `crates/redslang/build.rs`
    from the release's `SHA256SUMS`.
 4. Run the tests. `shim/shim.cpp` refuses headers of any other version at compile time, and is

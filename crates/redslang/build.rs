@@ -41,8 +41,9 @@ const DXC: &[(&str, &str, &str, &str, &[&str])] = &[
 ];
 
 const SLANG_VERSION: &str = "2026.23.1";
+/// The `slang prebuilt` release for this Slang and patch set: `slang-v<version>-<patch hash>`.
 const RELEASE_URL: &str =
-    "https://github.com/argon-chat/redslangc/releases/download/slang-v2026.23.1";
+    "https://github.com/argon-chat/redslangc/releases/download/slang-v2026.23.1-8ff1cdb9";
 
 /// Prebuilt archives (`slang-<version>-<key>.tar.gz`) and their sha256, from the release's
 /// SHA256SUMS. Windows has one build per MSVC runtime: `mt` for `+crt-static`, `md` otherwise.

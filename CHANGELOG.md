@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Slang 2026.23.1, with patches (`patches/slang`, applied by `scripts/build-slang.sh`) that let
+  its WGSL backend write what naga 31 accepts: `acceleration_structure` and `ray_query` types,
+  `RayQuery` methods and `TraceRayInline` as naga's ray query builtins, `binding_array` for
+  arrays of acceleration structures and constant buffers, and the `enable wgpu_ray_query;` and
+  `enable wgpu_binding_array;` directives they need. Functions that take a `RayQuery` are
+  inlined, since naga needs the query to be a local variable.
+- Slang 2026.23 refuses `SampleCmp` and `GatherCmp` on a non-depth texture for WGSL with a
+  static assertion in its core module; the diagnostic keeps the assertion's text.
+- WGSL output changes with the new Slang: `loop` instead of `for(;;)`, parenthesised
+  comparisons, `const` instead of `var<private>` for constant arrays, and other float literal
+  spellings.
+- A rebuilt Slang in `REDSLANG_SLANG_DIR` relinks the crates that use it.
+
 ## 0.2.0 (2026-12-06)
 
 - `redslang::codegen` (cargo feature `codegen`) and the `codegen` request key build SPIR-V,

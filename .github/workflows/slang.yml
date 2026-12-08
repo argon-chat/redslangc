@@ -1,7 +1,8 @@
 # Builds Slang as static libraries for every supported target and publishes them as the
-# `slang-<tag>` release that crates/redslang/build.rs downloads. Run it by hand for a new tag,
-# then copy SHA256SUMS into the PREBUILT table in build.rs. To add a platform to an existing
-# release, list its key in `only`; archives already published are never replaced.
+# `slang-<tag>` release that crates/redslang/build.rs downloads, with patches/slang applied (a
+# changed patch means deleting the release's archives by hand and rebuilding). Run it by hand
+# for a new tag, then copy SHA256SUMS into the PREBUILT table in build.rs. To add a platform to
+# an existing release, list its key in `only`; archives already published are never replaced.
 name: slang prebuilt
 
 on:
@@ -10,7 +11,7 @@ on:
       tag:
         description: Slang release tag
         required: true
-        default: v2026.12
+        default: v2026.23.1
       only:
         description: Build only these keys, comma-separated (empty builds every key)
         required: false

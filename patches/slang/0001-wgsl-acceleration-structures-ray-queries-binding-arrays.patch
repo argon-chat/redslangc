@@ -1,0 +1,93 @@
+Subject: [PATCH 1/2] WGSL: acceleration structures, ray queries and binding arrays for naga
+
+The WGSL emitter wrote no type for a RaytracingAccelerationStructure (`var tlas : ;`) and never
+asked for the `enable` directives naga needs. Name acceleration structures and ray queries the
+way naga's `wgpu_ray_query` extension spells them, and enable that extension when either type
+is emitted. Arrays of acceleration structures and of constant buffers become `binding_array`,
+like arrays of textures and samplers, and every `binding_array` enables `wgpu_binding_array`.
+
+`wgpu_*` directives are naga (wgpu) extensions that Tint rejects; upstream, this needs a way to
+tell the two WGSL consumers apart.
+
+Applied by redslangc's scripts/build-slang.sh on top of Slang v2026.23.1.
+
+diff --git a/source/slang/emission/slang-emit-wgsl.cpp b/source/slang/emission/slang-emit-wgsl.cpp
+index a853eb1..1b63b5f 100644
+--- a/source/slang/emission/slang-emit-wgsl.cpp
++++ b/source/slang/emission/slang-emit-wgsl.cpp
+@@ -299,10 +299,13 @@ void WGSLSourceEmitter::emitStructDeclarationSeparatorImpl()
+ 
+ // WGSL cannot use a texture or a sampler as an `array` element; an array of them is a
+ // `binding_array`. Tint accepts a sized `binding_array` of sampled textures (the
+-// `sized_binding_array` language feature); naga also accepts unsized ones and samplers.
++// `sized_binding_array` language feature); naga also accepts unsized ones, samplers,
++// acceleration structures and uniform buffers, behind `enable wgpu_binding_array;`.
+ static bool isBindingArrayElementType(IRInst* elementType)
+ {
+-    return as<IRTextureTypeBase>(elementType) || as<IRSamplerStateTypeBase>(elementType);
++    return as<IRTextureTypeBase>(elementType) || as<IRSamplerStateTypeBase>(elementType) ||
++           as<IRRaytracingAccelerationStructureType>(elementType) ||
++           as<IRConstantBufferType>(elementType);
+ }
+ 
+ static bool isPowerOf2(const uint32_t n)
+@@ -656,7 +659,7 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+     case kIROp_ArrayType:
+         {
+             if (isBindingArrayElementType(type->getOperand(0)))
+-                m_writer->emit("binding_");
++                emitBindingArrayPrefix();
+             m_writer->emit("array<");
+             emitType((IRType*)type->getOperand(0));
+             m_writer->emit(", ");
+@@ -667,7 +670,7 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+     case kIROp_UnsizedArrayType:
+         {
+             if (isBindingArrayElementType(type->getOperand(0)))
+-                m_writer->emit("binding_");
++                emitBindingArrayPrefix();
+             m_writer->emit("array<");
+             emitType((IRType*)type->getOperand(0));
+             m_writer->emit(">");
+@@ -756,6 +759,15 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+         }
+         return;
+ 
++    case kIROp_RaytracingAccelerationStructureType:
++        _requireExtension(toSlice("wgpu_ray_query"));
++        m_writer->emit("acceleration_structure");
++        return;
++    case kIROp_RayQueryType:
++        _requireExtension(toSlice("wgpu_ray_query"));
++        m_writer->emit("ray_query");
++        return;
++
+     case kIROp_AtomicType:
+         {
+             m_writer->emit("atomic<");
+@@ -2057,6 +2069,12 @@ void WGSLSourceEmitter::_requireExtension(const UnownedStringSlice& name)
+     m_extensionTracker->requireExtension(name);
+ }
+ 
++void WGSLSourceEmitter::emitBindingArrayPrefix()
++{
++    _requireExtension(toSlice("wgpu_binding_array"));
++    m_writer->emit("binding_");
++}
++
+ void WGSLSourceEmitter::handleRequiredCapabilitiesImpl(IRInst* inst)
+ {
+     for (auto decoration : inst->getDecorations())
+diff --git a/source/slang/emission/slang-emit-wgsl.h b/source/slang/emission/slang-emit-wgsl.h
+index 19f7d8f..408d2d5 100644
+--- a/source/slang/emission/slang-emit-wgsl.h
++++ b/source/slang/emission/slang-emit-wgsl.h
+@@ -94,6 +94,8 @@ private:
+ 
+     void _requireExtension(const UnownedStringSlice& name);
+ 
++    void emitBindingArrayPrefix();
++
+     bool m_f16ExtensionEnabled = false;
+ 
+     // Set when a push-constant buffer is emitted as `var<immediate>`.

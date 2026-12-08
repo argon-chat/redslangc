@@ -6,6 +6,8 @@
 #   mt|md picks the MSVC runtime (static or DLL CRT); ignored elsewhere.
 # On Windows run it from a shell with the MSVC environment (vcvars64 / Launch-VsDevShell).
 # Needs git, cmake, ninja and a C++17 compiler.
+#
+# patches/slang/*.patch are applied to the checkout in order; each says what it changes.
 set -euo pipefail
 
 tag=$1
@@ -15,6 +17,7 @@ crt=${4:-mt}
 
 src="$work/slang"
 build="$work/build-$crt"
+patches="$(cd "$(dirname "$0")/.." && pwd)/patches/slang"
 
 if [ ! -d "$src/.git" ]; then
   git clone --quiet --depth 1 --branch "$tag" https://github.com/shader-slang/slang "$src"
@@ -23,6 +26,12 @@ fi
 # slang-rhi and friends, which is slow and runs hosted runners out of memory.
 for sub in unordered_dense miniz lz4 cmark vulkan metal-cpp fast_float spirv-headers lua; do
   git -C "$src" submodule update --init --depth 1 "external/$sub"
+done
+
+for patch in "$patches"/*.patch; do
+  # A work directory reused from an earlier run already has it.
+  if git -C "$src" apply --reverse --check "$patch" 2>/dev/null; then continue; fi
+  git -C "$src" apply "$patch"
 done
 
 case "$(uname -s)" in
@@ -103,4 +112,6 @@ cp "$src/external/fast_float/LICENSE-MIT" "$out/licenses/fast_float.txt"
 cp "$src/external/spirv-headers/LICENSE" "$out/licenses/spirv-headers.txt"
 cp "$src/external/vulkan/LICENSE.md" "$out/licenses/vulkan-headers.txt"
 cp "$src/external/metal-cpp/LICENSE.txt" "$out/licenses/metal-cpp.txt"
+mkdir -p "$out/licenses/slang-patches"
+cp "$patches"/*.patch "$out/licenses/slang-patches/"
 echo "${tag#v}" >"$out/VERSION"

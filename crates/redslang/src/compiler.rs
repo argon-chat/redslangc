@@ -9,7 +9,7 @@ use crate::reflection::repair_json;
 use crate::request::{DebugInfo, MatrixLayout, Optimization, Request, Target, TargetSpec};
 use crate::sys;
 
-/// The Slang release linked into this build, e.g. `2026.12`.
+/// The Slang release linked into this build, e.g. `2026.23.1`.
 pub fn slang_version() -> &'static str {
     // SAFETY: the shim returns a pointer to a static NUL-terminated string literal.
     unsafe { CStr::from_ptr(sys::rs_slang_version()) }

@@ -532,6 +532,7 @@ impl Fxc {
         Ok(code.ok_or("FXC returned no code")?.bytes())
     }
 
+    /// Never reached: [`Fxc::load`] fails off Windows.
     #[cfg(not(windows))]
     pub fn compile(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, String> {
         unreachable!("Fxc::load fails off Windows")

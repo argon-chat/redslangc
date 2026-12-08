@@ -338,6 +338,43 @@ fn a_json_request_matches_the_flag_form() {
 }
 
 #[test]
+fn wgsl_reflection_reads_the_wgsl_target() {
+    let request = serde_json::json!({
+        "source": SHADER, "target": ["wgsl"], "wgsl-reflection": true,
+    });
+    let piped = run_with_stdin(&["--request", "-"], &request.to_string());
+    assert_eq!(
+        piped.status.code(),
+        Some(0),
+        "{}",
+        json(&piped)["diagnostics"]
+    );
+    let flags = run_with_stdin(&["-t", "wgsl", "--wgsl-reflection"], SHADER);
+    assert_eq!(json(&piped), json(&flags));
+
+    let r = &json(&piped)["wgsl-reflection"];
+    assert_eq!(r["ok"], true);
+    let global = &r["globals"][0];
+    assert_eq!(
+        (&global["space"], &global["group"], &global["size"]),
+        (&"uniform".into(), &0.into(), &16.into())
+    );
+    let entry = &r["entry-points"][0];
+    assert_eq!(entry["stage"], "fragment");
+    assert_eq!(
+        entry["inputs"][0],
+        serde_json::json!({"builtin": "position", "type": "vec4<f32>"})
+    );
+    assert_eq!(
+        entry["bindings"],
+        serde_json::json!([{"group": 0, "binding": 0}])
+    );
+
+    let without = run_with_stdin(&["-t", "wgsl"], SHADER);
+    assert!(json(&without).get("wgsl-reflection").is_none());
+}
+
+#[test]
 fn concurrent_processes_write_their_own_outputs() {
     let tmp = TempDir::new("parallel");
     let children: Vec<_> = (0..8)

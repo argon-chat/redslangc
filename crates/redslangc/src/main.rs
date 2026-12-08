@@ -41,9 +41,9 @@ struct Cli {
     /// The keys are `source` (required) and the long names of the options below: `source-name`,
     /// `module`, `import` and `file` (objects from NAME or PATH to the contents), `target`,
     /// `include`, `define` and `entry` (arrays), `matrix-layout`, `optimization`, `debug`,
-    /// `no-line-directives`, `warnings-as-errors` and `codegen` (the --codegen object; `source`
-    /// may then be left out if it has `wgsl`). -o, --out-dir, --reflection and --no-reflection
-    /// stay on the command line. For example:
+    /// `no-line-directives`, `warnings-as-errors`, `wgsl-reflection` and `codegen` (the --codegen
+    /// object; `source` may then be left out if it has `wgsl`). -o, --out-dir, --reflection and
+    /// --no-reflection stay on the command line. For example:
     ///
     /// {"source": "import sk; ...", "source-name": "effects/glow.slang", "import": {"sk":
     /// "module sk; ..."}, "target": ["hlsl:sm_5_0", "wgsl"]}
@@ -53,7 +53,7 @@ struct Cli {
         conflicts_with_all = [
             "input", "targets", "include", "imports", "files", "module", "source_name", "defines",
             "entries", "matrix_layout", "optimization", "debug", "no_line_directives",
-            "warnings_as_errors", "codegen",
+            "warnings_as_errors", "codegen", "wgsl_reflection",
         ]
     )]
     request: Option<PathBuf>,
@@ -98,6 +98,12 @@ struct Cli {
     /// Leave reflection out of the JSON output.
     #[arg(long)]
     no_reflection: bool,
+
+    /// Add what naga reads of the WGSL target to the JSON output, as `wgsl-reflection`: structs
+    /// with their layout, globals, each entry point's inputs, outputs, bindings and workgroup
+    /// memory, and the textures sampled with each sampler.
+    #[arg(long, conflicts_with_all = ["output", "out_dir"])]
+    wgsl_reflection: bool,
 
     /// Directory searched for `import` and `#include`, repeatable.
     #[arg(short = 'I', long = "include", value_name = "DIR")]
@@ -225,6 +231,8 @@ struct JsonRequest {
     no_line_directives: bool,
     #[serde(default)]
     warnings_as_errors: bool,
+    #[serde(default)]
+    wgsl_reflection: bool,
 }
 
 fn parsed<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -536,6 +544,7 @@ fn read_request(cli: &mut Cli, path: &Path) -> Result<(Sources, Option<CodegenRe
     cli.debug = r.debug.unwrap_or(cli.debug);
     cli.no_line_directives = r.no_line_directives;
     cli.warnings_as_errors = r.warnings_as_errors;
+    cli.wgsl_reflection = r.wgsl_reflection;
     let module = r.module.unwrap_or_else(|| "shader".into());
     let sources = Sources {
         source_name: r.source_name.unwrap_or_else(|| format!("{module}.slang")),
@@ -597,6 +606,13 @@ fn json_success(cli: &Cli, output: &Output) -> Value {
         Value::String(output.diagnostics.raw.clone()),
     );
     map.insert("messages".into(), messages(&output.diagnostics));
+    if cli.wgsl_reflection {
+        let wgsl = output.get(Target::Wgsl).and_then(|t| t.text());
+        map.insert(
+            "wgsl-reflection".into(),
+            wgsl.map_or(Value::Null, codegen::wgsl_reflection),
+        );
+    }
     Value::Object(map)
 }
 

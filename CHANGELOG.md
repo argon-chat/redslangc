@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 (2026-12-09)
+
+- `--wgsl-reflection` (`wgsl-reflection` in a request) adds what naga reads of the WGSL target:
+  struct layouts by WGSL's rules, globals with their sizes, each entry point's inputs, outputs,
+  bindings and workgroup memory, and the textures sampled with each sampler, followed through
+  function arguments. `redslang::codegen::reflect_wgsl` returns the same.
+
 ## 0.3.1 (2026-12-08)
 
 - `codegen` takes a `shader-model` for the DXIL blobs, `6.0` to `6.9`, or `5.1` for DXBC that

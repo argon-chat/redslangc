@@ -5,6 +5,7 @@
 mod dxc;
 mod maps;
 mod metal;
+mod reflect;
 mod wgsl;
 
 use std::borrow::Cow;
@@ -21,6 +22,9 @@ use sha2::{Digest, Sha256};
 pub use dxc::{DXC_VARIABLE, Dxc, FXC_FLAGS, Fxc};
 pub use hlsl::ShaderModel;
 pub use metal::{MACOS_MIN, MSL_VERSION};
+pub use reflect::{
+    EntryUse, Global, Io, Member, ModuleReflection, Sample, StructLayout, WgslType, reflect_wgsl,
+};
 
 /// The naga release the blobs are translated with, as pinned in this crate's manifest.
 pub const NAGA_VERSION: &str = "31.0.1";

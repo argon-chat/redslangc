@@ -212,6 +212,34 @@ layout that does not cover what an entry point uses, or the WGSL failing to pars
 sets `ok` to `false` with an `error` and redslangc exits with 1. A request naming an entry point
 the shader does not have, or a malformed one, exits with 2.
 
+### WGSL reflection
+
+`--wgsl-reflection` (`"wgsl-reflection": true` in a request) adds what naga reads of the WGSL
+target, for a build that lays out buffers and writes pipeline layouts without parsing WGSL:
+
+```
+{"ok": true,
+ "structs": {"Light": {"size": 48, "align": 16, "members": [
+   {"name": "color", "type": {"kind": "vector", "scalar": "f32", "length": 3}, "offset": 0}, ...]}},
+ "globals": [{"name": "light", "space": "uniform", "access": null, "group": 0, "binding": 0,
+              "type": {"kind": "struct", "name": "Light"}, "size": 48}, ...],
+ "entry-points": [{"name": "fs", "stage": "fragment",
+   "inputs": [{"location": 0, "type": "vec2<f32>"}, {"location": 1, "type": "u32", "interpolate": "flat"}],
+   "outputs": [{"location": 0, "type": "vec4<f32>"}],
+   "bindings": [{"group": 0, "binding": 0}], "workgroup-storage": 0}],
+ "samples": [{"texture": "tex", "sampler": "smp", "function": "textureSampleLevel", "compare": false}]}
+```
+
+Struct layouts follow WGSL's rules, `@align` included. A type's `kind` is `scalar`, `vector`,
+`matrix`, `atomic`, `array` (with its `stride`; `count` is `null` when runtime-sized or set by an
+override), `binding-array`, `struct` or `opaque` (a texture, sampler or other handle, with its
+`params`: `["rgba8unorm", "write"]`). A global's `size` counts one element of a runtime-sized
+array. An entry point's `inputs` and `outputs` flatten structs, and `interpolate` is left out for
+naga's default; `bindings` and `workgroup-storage` (each workgroup variable rounded up to 16
+bytes, as wgpu counts it) cover the functions it calls. `samples` follows textures and samplers
+through function arguments. The module is parsed but not validated, so a build can say in its own
+words what is wrong with what it declares; WGSL naga cannot parse gives `{"ok": false, "error"}`.
+
 DXIL is compiled by DXC, loaded at run time: from `--dxc PATH` or `$REDSLANG_DXC` (the library
 or a directory holding it) when given, else from beside the program (and, in debug builds, from
 where the build downloaded it). With the `codegen` feature, `build.rs` downloads Microsoft's

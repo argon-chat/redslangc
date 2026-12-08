@@ -557,6 +557,136 @@ fn no_blob(n: &NoBlob) -> Value {
     Value::Object(map)
 }
 
+/// The `wgsl-reflection` value of the output: what naga reads of the WGSL, or why it refuses it.
+pub fn wgsl_reflection(wgsl: &str) -> Value {
+    let r = match cg::reflect_wgsl(wgsl) {
+        Ok(r) => r,
+        Err(e) => return json!({"ok": false, "error": e.to_string()}),
+    };
+    let structs: Map<String, Value> = r
+        .structs
+        .iter()
+        .map(|s| {
+            let members: Vec<Value> = s
+                .members
+                .iter()
+                .map(|m| json!({"name": m.name, "type": type_json(&m.ty), "offset": m.offset}))
+                .collect();
+            (
+                s.name.clone(),
+                json!({"size": s.size, "align": s.align, "members": members}),
+            )
+        })
+        .collect();
+    let globals: Vec<Value> = r
+        .globals
+        .iter()
+        .map(|g| {
+            json!({
+                "name": g.name,
+                "space": g.space,
+                "access": g.access,
+                "group": g.binding.map(|b| b.0),
+                "binding": g.binding.map(|b| b.1),
+                "type": type_json(&g.ty),
+                "size": g.size,
+            })
+        })
+        .collect();
+    let entry_points: Vec<Value> = r
+        .entry_points
+        .iter()
+        .map(|e| {
+            let mut map = Map::new();
+            map.insert("name".into(), json!(e.name));
+            map.insert("stage".into(), json!(e.stage.name()));
+            map.insert("inputs".into(), e.inputs.iter().map(io_json).collect());
+            map.insert("outputs".into(), e.outputs.iter().map(io_json).collect());
+            map.insert(
+                "bindings".into(),
+                e.bindings
+                    .iter()
+                    .map(|(group, binding)| json!({"group": group, "binding": binding}))
+                    .collect(),
+            );
+            map.insert("workgroup-storage".into(), json!(e.workgroup_storage));
+            Value::Object(map)
+        })
+        .collect();
+    let samples: Vec<Value> = r
+        .samples
+        .iter()
+        .map(|s| {
+            json!({
+                "texture": s.texture,
+                "sampler": s.sampler,
+                "function": s.function,
+                "compare": s.compare,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "structs": structs,
+        "globals": globals,
+        "entry-points": entry_points,
+        "samples": samples,
+    })
+}
+
+fn type_json(t: &cg::WgslType) -> Value {
+    use cg::WgslType as T;
+    match t {
+        T::Scalar(s) => json!({"kind": "scalar", "scalar": s}),
+        T::Vector { scalar, length } => {
+            json!({"kind": "vector", "scalar": scalar, "length": length})
+        }
+        T::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => json!({"kind": "matrix", "columns": columns, "rows": rows, "scalar": scalar}),
+        T::Atomic(s) => json!({"kind": "atomic", "scalar": s}),
+        T::Array {
+            element,
+            count,
+            stride,
+        } => {
+            json!({"kind": "array", "element": type_json(element), "count": count, "stride": stride})
+        }
+        T::BindingArray { element, count } => {
+            json!({"kind": "binding-array", "element": type_json(element), "count": count})
+        }
+        T::Struct(name) => json!({"kind": "struct", "name": name}),
+        T::Opaque { name, params } => json!({"kind": "opaque", "name": name, "params": params}),
+    }
+}
+
+/// An entry point's input or output as a host checks pipelines against it: `blendSrc` keeps the
+/// camelCase of the shader set files it is written into.
+fn io_json(io: &cg::Io) -> Value {
+    match io {
+        cg::Io::Builtin { name, ty } => json!({"builtin": name, "type": ty}),
+        cg::Io::Location {
+            location,
+            ty,
+            interpolate,
+            blend_src,
+        } => {
+            let mut map = Map::new();
+            map.insert("location".into(), json!(location));
+            map.insert("type".into(), json!(ty));
+            if let Some(i) = interpolate {
+                map.insert("interpolate".into(), json!(i));
+            }
+            if let Some(b) = blend_src {
+                map.insert("blendSrc".into(), json!(b));
+            }
+            Value::Object(map)
+        }
+    }
+}
+
 fn vertex_buffer_json(b: &Option<VertexBufferLayout>) -> Value {
     let Some(b) = b else { return Value::Null };
     json!({

@@ -101,6 +101,12 @@ fn parse_items(raw: &str) -> Vec<Diagnostic> {
         } else if let Some(label) = caret_label(trimmed) {
             // The label under the caret repeats the headline with the specifics filled in.
             item.message = label.to_owned();
+        } else if let Some(label) = trimmed
+            .strip_prefix("| ")
+            .filter(|label| label.starts_with(item.message.as_str()))
+        {
+            // Without a source line to point into (a core-module location) the label has no caret.
+            item.message = label.trim().to_owned();
         } else if trimmed.starts_with("--") && trimmed.ends_with('\'') {
             open = None;
         }
@@ -238,6 +244,20 @@ abort compilation: fatal error[E40003]: compilation ceased
         assert_eq!(d.items[3].file, None);
         assert_eq!(d.items[4].code, Some(40003));
         assert!(d.has_errors());
+    }
+
+    #[test]
+    fn keeps_labels_of_core_module_locations() {
+        let raw = "error[E41400]: static assertion failed\n\
+                   --> hlsl.meta.slang:1394:18\n \
+                   | static assertion failed, needs a depth texture\n\
+                   -'\n";
+        let d = Diagnostics::parse(raw.to_owned());
+        assert_eq!(
+            d.items[0].message,
+            "static assertion failed, needs a depth texture"
+        );
+        assert_eq!(d.items[0].line, Some(1394));
     }
 
     #[test]

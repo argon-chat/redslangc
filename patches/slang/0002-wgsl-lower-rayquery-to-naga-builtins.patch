@@ -1,0 +1,423 @@
+Subject: [PATCH 2/2] WGSL: lower RayQuery to naga's ray query built-ins
+
+TraceRayInline, Proceed, Abort, CommitNonOpaqueTriangleHit, CommitProceduralPrimitiveHit,
+CandidateType, CommittedStatus and the candidate and committed properties naga's
+`RayIntersection` carries (ray t, instance index and ID, primitive and geometry index,
+barycentrics, front face, contribution to the hit group index, both transforms) get a `wgsl`
+case, and the `rayquery` capability includes WGSL. RayFlags, WorldRayOrigin, WorldRayDirection,
+RayTMin, the object-space ray and the triangle vertex positions have no naga counterpart and
+stay unavailable on WGSL.
+
+naga accepts a ray query operand only when it names a local variable of the function that
+uses it, so WGSL legalization force-inlines functions that take a RayQuery, and refuses
+(E56111) a RayQuery kept in a struct, in an array or at module scope, which would otherwise
+trace with copies.
+
+Applied by redslangc's scripts/build-slang.sh on top of Slang v2026.23.1, after patch 1.
+
+diff --git a/source/slang/hlsl.meta.slang b/source/slang/hlsl.meta.slang
+index c0ec3ea..001637f 100644
+--- a/source/slang/hlsl.meta.slang
++++ b/source/slang/hlsl.meta.slang
+@@ -22902,7 +22902,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+ 
+ 
+     __glsl_extension(GL_EXT_ray_query)
+-    [require(glsl_spirv, rayquery)]
++    [require(glsl_spirv_wgsl, rayquery)]
+     [mutating]
+     void __rayQueryInitializeEXT(
+         RaytracingAccelerationStructure accelerationStructure,
+@@ -22916,6 +22916,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+         __target_switch
+         {
+         case glsl: __intrinsic_asm "rayQueryInitializeEXT($0, $1, $2, $3, $4, $5, $6, $7)";
++        case wgsl: __intrinsic_asm "rayQueryInitialize(&$0, $1, RayDesc($2, $3, $5, $7, $4, $6))";
+         case spirv:
+             spirv_asm [__assumeValidResourceOperands] {
+                 OpRayQueryInitializeKHR &this $accelerationStructure $rayFlags $instanceInclusionMask $origin $tMin $direction $tMax;
+@@ -22977,7 +22978,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     /// @param ray Description of ray parameters (origin, direction, tMin, tMax)
+     [__unsafeForceInlineEarly]
+     [mutating]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     void TraceRayInline(
+         RaytracingAccelerationStructure accelerationStructure,
+         RAY_FLAG                        rayFlags,
+@@ -22989,6 +22990,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+         case hlsl: __intrinsic_asm ".TraceRayInline";
+         case glsl:
+         case spirv:
++        case wgsl:
+             __rayQueryInitializeEXT(
+                 accelerationStructure,
+                 rayFlags | rayFlagsGeneric,
+@@ -23020,7 +23022,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     /// @remarks When true is returned, use Candidate* methods to evaluate the hit
+     __glsl_extension(GL_EXT_ray_query)
+     [mutating]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     bool Proceed()
+     {
+         __target_switch
+@@ -23028,6 +23030,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+         case hlsl: __intrinsic_asm ".Proceed";
+         case glsl: __intrinsic_asm "rayQueryProceedEXT";
+         case metal: __intrinsic_asm "$0->next()";
++        case wgsl: __intrinsic_asm "rayQueryProceed(&$0)";
+         case spirv: return spirv_asm
+             {
+                 result:$$bool = OpRayQueryProceedKHR &this
+@@ -23039,7 +23042,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     /// @remarks Causes subsequent Proceed() calls to return false
+     __glsl_extension(GL_EXT_ray_query)
+     [mutating]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     void Abort()
+     {
+         __target_switch
+@@ -23047,6 +23050,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+         case hlsl: __intrinsic_asm ".Abort";
+         case glsl: __intrinsic_asm "rayQueryTerminateEXT";
+         case metal: __intrinsic_asm "$0->abort()";
++        case wgsl: __intrinsic_asm "rayQueryTerminate(&$0)";
+         case spirv: spirv_asm { OpRayQueryTerminateKHR &this };
+         }
+     }
+@@ -23055,7 +23059,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [mutating]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     void CommitNonOpaqueTriangleHit()
+     {
+         __target_switch
+@@ -23063,6 +23067,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+         case hlsl: __intrinsic_asm ".CommitNonOpaqueTriangleHit";
+         case glsl: __intrinsic_asm "rayQueryConfirmIntersectionEXT";
+         case metal: __intrinsic_asm "$0->commit_triangle_intersection()";
++        case wgsl: __intrinsic_asm "rayQueryConfirmIntersection(&$0)";
+         case spirv: spirv_asm { OpRayQueryConfirmIntersectionKHR &this };
+         }
+     }
+@@ -23072,7 +23077,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [mutating]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     void CommitProceduralPrimitiveHit(float t)
+     {
+         __target_switch
+@@ -23080,6 +23085,7 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+         case hlsl: __intrinsic_asm ".CommitProceduralPrimitiveHit";
+         case glsl: __intrinsic_asm "rayQueryGenerateIntersectionEXT";
+         case metal: __intrinsic_asm "$0->commit_bounding_box_intersection($1)";
++        case wgsl: __intrinsic_asm "rayQueryGenerateIntersection(&$0, $1)";
+         case spirv: spirv_asm { OpRayQueryGenerateIntersectionKHR &this $t };
+         }
+     }
+@@ -23096,13 +23102,14 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [NonUniformReturn]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     CANDIDATE_TYPE CandidateType()
+     {
+         __target_switch
+         {
+         case hlsl: __intrinsic_asm ".CandidateType";
+         case glsl: __intrinsic_asm "rayQueryGetIntersectionTypeEXT($0, false)";
++        case wgsl: __intrinsic_asm "u32(rayQueryGetCandidateIntersection(&$0).kind == RAY_QUERY_INTERSECTION_AABB)";
+         case spirv:
+             uint RayQueryCandidateIntersectionKHR = 0;
+             return spirv_asm {
+@@ -23133,13 +23140,14 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [NonUniformReturn]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     COMMITTED_STATUS CommittedStatus()
+     {
+         __target_switch
+         {
+         case hlsl: __intrinsic_asm ".CommittedStatus";
+         case glsl: __intrinsic_asm "rayQueryGetIntersectionTypeEXT($0, true)";
++        case wgsl: __intrinsic_asm "rayQueryGetCommittedIntersection(&$0).kind";
+         case spirv:
+             uint RayQueryCommittedIntersectionKHR = 1;
+             return spirv_asm
+@@ -23192,13 +23200,14 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [NonUniformReturn]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     float CandidateTriangleRayT()
+     {
+         __target_switch
+         {
+         case hlsl: __intrinsic_asm ".CandidateTriangleRayT";
+         case glsl: __intrinsic_asm "rayQueryGetIntersectionTEXT($0, false)";
++        case wgsl: __intrinsic_asm "rayQueryGetCandidateIntersection(&$0).t";
+         case metal: __intrinsic_asm "$0->get_candidate_triangle_distance()";
+         case spirv:
+             uint iCandidateOrCommitted = 0;
+@@ -23214,13 +23223,14 @@ struct RayQuery <let rayFlagsGeneric : RAY_FLAG = RAY_FLAG_NONE>
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [NonUniformReturn]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     float CommittedRayT()
+     {
+         __target_switch
+         {
+         case hlsl: __intrinsic_asm ".CommittedRayT";
+         case glsl: __intrinsic_asm "rayQueryGetIntersectionTEXT($0, true)";
++        case wgsl: __intrinsic_asm "rayQueryGetCommittedIntersection(&$0).t";
+         case metal: __intrinsic_asm "$0->get_committed_distance()";
+         case spirv:
+             uint iCandidateOrCommitted = 1;
+@@ -23753,18 +23763,22 @@ ${
+         auto ccName = kCandidateCommitted[candidateOrCommitted];
+         auto ccNameMetal = kCandidateCommittedMetal[candidateOrCommitted];
+         auto ccTF = candidateOrCommitted == 0 ? "false" : "true";
++        // naga's `RayIntersection` holds every candidate or committed property WGSL can query.
++        auto ccWGSL = candidateOrCommitted == 0 ? "rayQueryGetCandidateIntersection(&$0)"
++                                                : "rayQueryGetCommittedIntersection(&$0)";
+ $}
+ 
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [NonUniformReturn]
+-    [require(glsl_hlsl_spirv, rayquery)]
++    [require(glsl_hlsl_spirv_wgsl, rayquery)]
+     uint $(ccName)InstanceContributionToHitGroupIndex()
+     {
+         __target_switch
+         {
+         case hlsl: __intrinsic_asm ".$(ccName)InstanceContributionToHitGroupIndex";
+         case glsl: __intrinsic_asm "rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT($0, $(ccTF))";
++        case wgsl: __intrinsic_asm "$(ccWGSL).sbt_record_offset";
+         case spirv:
+             uint iCandidateOrCommitted = $(candidateOrCommitted);
+             return spirv_asm
+@@ -23817,10 +23831,11 @@ $}
+     {
+         const char* name;
+         const char* metalName;
++        const char* wgslName;
+     };
+     const RayQueryMatrixMethodEntry rayQueryMatrixMethods[] = {
+-        {"ObjectToWorld", "object_to_world_transform"},
+-        {"WorldToObject", "world_to_object_transform"},
++        {"ObjectToWorld", "object_to_world_transform", "object_to_world"},
++        {"WorldToObject", "world_to_object_transform", "world_to_object"},
+     };
+     for (auto method : rayQueryMatrixMethods) {
+     $}
+@@ -23831,7 +23846,7 @@ $}
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [NonUniformReturn]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     float3x4 $(ccName)$(method.name)3x4()
+     {
+         __target_switch
+@@ -23839,6 +23854,7 @@ $}
+         case glsl: __intrinsic_asm "transpose(rayQueryGetIntersection$(method.name)EXT($0, $(ccTF)))";
+         case hlsl: __intrinsic_asm ".$(ccName)$(method.name)3x4";
+         case metal: __intrinsic_asm "transpose($0->get_$(ccNameMetal)$(method.metalName)())";
++        case wgsl: __intrinsic_asm "transpose($(ccWGSL).$(method.wgslName))";
+         case spirv:
+             uint iCandidateOrCommitted = $(candidateOrCommitted);
+             return spirv_asm
+@@ -23855,7 +23871,7 @@ $}
+     __glsl_extension(GL_EXT_ray_query)
+     [__readNone]
+     [NonUniformReturn]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require(glsl_hlsl_metal_spirv_wgsl, rayquery)]
+     float4x3 $(ccName)$(method.name)4x3()
+     {
+         __target_switch
+@@ -23863,6 +23879,7 @@ $}
+         case glsl: __intrinsic_asm "rayQueryGetIntersection$(method.name)EXT($0, $(ccTF))";
+         case hlsl: __intrinsic_asm ".$(ccName)$(method.name)4x3";
+         case metal: __intrinsic_asm "$0->get_$(ccNameMetal)$(method.metalName)()";
++        case wgsl: __intrinsic_asm "$(ccWGSL).$(method.wgslName)";
+         case spirv:
+             uint iCandidateOrCommitted = $(candidateOrCommitted);
+             return spirv_asm
+@@ -23882,26 +23899,28 @@ ${
+         const char* hlslName;
+         const char* glslName;
+         const char* metalName;
++        const char* wgslName;
+     };
+     const RayQueryMethodEntry rayQueryMethods[] = {
+-        {"uint", "InstanceIndex", "InstanceId", "instance_id"},
+-        {"uint", "InstanceID", "InstanceCustomIndex", "user_instance_id"},
+-        {"uint", "PrimitiveIndex", "PrimitiveIndex", "primitive_id"},
+-        {"uint", "GeometryIndex", "GeometryIndex", "geometry_id"},
+-        {"float3", "ObjectRayOrigin", "ObjectRayOrigin", "ray_origin"},
+-        {"float3", "ObjectRayDirection", "ObjectRayDirection", "ray_direction"},
+-        {"bool", "TriangleFrontFace", "FrontFace", "triangle_front_facing"},
+-        {"float2", "TriangleBarycentrics", "Barycentrics", "triangle_barycentric_coord"},
++        {"uint", "InstanceIndex", "InstanceId", "instance_id", "instance_index"},
++        {"uint", "InstanceID", "InstanceCustomIndex", "user_instance_id", "instance_custom_data"},
++        {"uint", "PrimitiveIndex", "PrimitiveIndex", "primitive_id", "primitive_index"},
++        {"uint", "GeometryIndex", "GeometryIndex", "geometry_id", "geometry_index"},
++        {"float3", "ObjectRayOrigin", "ObjectRayOrigin", "ray_origin", nullptr},
++        {"float3", "ObjectRayDirection", "ObjectRayDirection", "ray_direction", nullptr},
++        {"bool", "TriangleFrontFace", "FrontFace", "triangle_front_facing", "front_face"},
++        {"float2", "TriangleBarycentrics", "Barycentrics", "triangle_barycentric_coord", "barycentrics"},
+     };
+     for (auto method : rayQueryMethods) {
+         // MSL names boolean queries "is_" and everything else "get_".
+         auto metalPrefix = strcmp(method.type, "bool") == 0 ? "is_" : "get_";
++        auto targets = method.wgslName ? "glsl_hlsl_metal_spirv_wgsl" : "glsl_hlsl_metal_spirv";
+ $}
+ 
+     __glsl_extension(GL_EXT_ray_query)
+     [__NoSideEffect]
+     [NonUniformReturn]
+-    [require(glsl_hlsl_metal_spirv, rayquery)]
++    [require($(targets), rayquery)]
+     $(method.type) $(ccName)$(method.hlslName)()
+     {
+         __target_switch
+@@ -23909,6 +23928,9 @@ $}
+         case hlsl: __intrinsic_asm ".$(ccName)$(method.hlslName)";
+         case glsl: __intrinsic_asm "rayQueryGetIntersection$(method.glslName)EXT($0, $(ccTF))";
+         case metal: __intrinsic_asm "$0->$(metalPrefix)$(ccNameMetal)$(method.metalName)()";
++${      if (method.wgslName) { $}
++        case wgsl: __intrinsic_asm "$(ccWGSL).$(method.wgslName)";
++${      } $}
+         case spirv:
+             uint iCandidateOrCommitted = $(candidateOrCommitted);
+             return spirv_asm
+diff --git a/source/slang/ir-passes/slang-ir-wgsl-legalize.cpp b/source/slang/ir-passes/slang-ir-wgsl-legalize.cpp
+index 1afffdf..cb55d99 100644
+--- a/source/slang/ir-passes/slang-ir-wgsl-legalize.cpp
++++ b/source/slang/ir-passes/slang-ir-wgsl-legalize.cpp
+@@ -7,6 +7,7 @@
+ #include "slang/ir/slang-ir-insts.h"
+ #include "slang/ir/slang-ir-util.h"
+ #include "slang/ir/slang-ir.h"
++#include "slang/slang-rich-diagnostics.h"
+ 
+ namespace Slang
+ {
+@@ -99,8 +100,62 @@ static void legalizeCall(IRCall* call)
+     }
+ }
+ 
++// naga accepts a `ray_query` operand only when it names a local variable of the function using
++// it, so a function that takes a ray query is inlined into its callers.
++static bool takesRayQuery(IRFunc* func)
++{
++    if (func->findDecoration<IRTargetIntrinsicDecoration>())
++        return false;
++    for (auto param : func->getParams())
++    {
++        IRType* type = param->getDataType();
++        if (auto ptrType = as<IRPtrTypeBase>(type))
++            type = ptrType->getValueType();
++        if (as<IRRayQueryType>(type))
++            return true;
++    }
++    return false;
++}
++
++static bool containsRayQuery(IRType* type)
++{
++    while (auto arrayType = as<IRArrayTypeBase>(type))
++        type = arrayType->getElementType();
++    if (as<IRRayQueryType>(type))
++        return true;
++    if (auto structType = as<IRStructType>(type))
++    {
++        for (auto field : structType->getFields())
++        {
++            if (containsRayQuery(field->getFieldType()))
++                return true;
++        }
++    }
++    return false;
++}
++
++// For the same reason a ray query in a struct, in an array or at module scope cannot be used:
++// each use would trace with a copy.
++static void checkRayQueryPlacement(IRInst* var, DiagnosticSink* sink)
++{
++    auto ptrType = as<IRPtrTypeBase>(var->getDataType());
++    if (!ptrType)
++        return;
++    auto type = ptrType->getValueType();
++    if (var->getOp() == kIROp_Var && as<IRRayQueryType>(type))
++        return;
++    if (containsRayQuery(type))
++        sink->diagnose(Diagnostics::RayQueryNotLocalVariableInWgsl{.location = var->sourceLoc});
++}
++
+ static void legalizeFunc(IRFunc* func)
+ {
++    if (takesRayQuery(func) && !func->findDecoration<IRForceInlineDecoration>())
++    {
++        IRBuilder builder(func);
++        builder.addForceInlineDecoration(func);
++    }
++
+     // Insert casts to convert integer return types
+     auto funcReturnType = func->getResultType();
+     if (isIntegralType(funcReturnType))
+@@ -153,6 +208,9 @@ static void legalizeSwitch(IRSwitch* switchInst)
+ 
+ static void processInst(IRInst* inst, TargetProgram* targetProgram, DiagnosticSink* sink)
+ {
++    if (inst->getOp() == kIROp_Var || inst->getOp() == kIROp_GlobalVar)
++        checkRayQueryPlacement(inst, sink);
++
+     switch (inst->getOp())
+     {
+     case kIROp_Call:
+diff --git a/source/slang/slang-capabilities.capdef b/source/slang/slang-capabilities.capdef
+index d501208..6962b13 100644
+--- a/source/slang/slang-capabilities.capdef
++++ b/source/slang/slang-capabilities.capdef
+@@ -1435,7 +1435,7 @@ alias ser_nv = raytracing + GL_NV_shader_invocation_reorder | cuda;
+ alias motionblur_nv = GL_NV_ray_tracing_motion_blur | cuda;
+ /// Capabilities needed for compute-shader rayquery
+ /// [Compound]
+-alias rayquery = GL_EXT_ray_query | _sm_6_3 | metal;
++alias rayquery = GL_EXT_ray_query | _sm_6_3 | metal | wgsl;
+ /// Capabilities needed for compute-shader rayquery and motion-blur
+ /// [Compound]
+ alias raytracing_motionblur =  raytracing + motionblur_nv | cuda;
+diff --git a/source/slang/slang-diagnostics.lua b/source/slang/slang-diagnostics.lua
+index fd0265b..1d67c18 100644
+--- a/source/slang/slang-diagnostics.lua
++++ b/source/slang/slang-diagnostics.lua
+@@ -6563,6 +6563,13 @@ warning(
+     span { loc = "location", message = "the entry point runs with ~targetWaveSize:int-lane waves, so code that assumes ~waveSize:int lanes per wave computes wrong results" }
+ )
+ 
++err(
++    "ray-query-not-local-variable-in-wgsl",
++    56111,
++    "a RayQuery must be a local variable of its own in WGSL",
++    span { loc = "location", message = "WGSL can only trace with a 'ray_query' that is a local variable of the function using it, so a RayQuery cannot be kept in a struct, in an array or at module scope." }
++)
++
+ -- SPIRV (57001-57007)
+ 
+ warning(

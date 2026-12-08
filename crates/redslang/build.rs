@@ -40,36 +40,37 @@ const DXC: &[(&str, &str, &str, &str, &[&str])] = &[
     ),
 ];
 
-const SLANG_VERSION: &str = "2026.12";
+const SLANG_VERSION: &str = "2026.23.1";
 const RELEASE_URL: &str =
-    "https://github.com/argon-chat/redslangc/releases/download/slang-v2026.12";
+    "https://github.com/argon-chat/redslangc/releases/download/slang-v2026.23.1";
 
 /// Prebuilt archives (`slang-<version>-<key>.tar.gz`) and their sha256, from the release's
 /// SHA256SUMS. Windows has one build per MSVC runtime: `mt` for `+crt-static`, `md` otherwise.
+/// An empty hash is a target whose archive the release does not have yet.
 const PREBUILT: &[(&str, &str)] = &[
     (
         "x86_64-pc-windows-msvc-mt",
-        "8b1f44eca1c43fa6c4a70667b69cc0dab21c9110626a62e6a49aad111f230b20",
+        "dabeaa05806b8e6a7dc0478a7a3c874371dd4914bc91f2cff9d4943e2d2a1398",
     ),
     (
         "x86_64-pc-windows-msvc-md",
-        "5b9b95b6424ccf1438d85214515b3a1dded3685caad0f8524e91f9faa91c3587",
+        "cc793263298920dc1bcdfbab541536954f7d3b9db7108fcae777ac7aa68004a8",
     ),
     (
         "x86_64-unknown-linux-gnu",
-        "30bfe34a4734d31cadfc7713ceb899c849094118f929a93993bee742292a9c66",
+        "97df677ad045aaf909b3adb7451c9fb23c979038081f3e2624740bf998b81375",
     ),
     (
         "aarch64-unknown-linux-gnu",
-        "729cd5e8b396a8a4e64a643331d1262fb03c5b5a871c1de50af585b22fc5084f",
+        "792d3c7fee97d52737cb4a9fe1a724bfdf77bfe7844715a0dd687a0c46514b61",
     ),
     (
         "aarch64-apple-darwin",
-        "c79c0f42100d2c846893b9994afe3482bf60319dd777663c285bd45e0fb52315",
+        "a464f29ed7cd661ff6146bd6702e63c4e5636a79388ba8b3657288ed26ca0358",
     ),
     (
         "x86_64-apple-darwin",
-        "a0956ae50df80df760081535ef6e13c0b40190c66443fc7c464aea29dd34b2b0",
+        "29383433f64a71c444736ac42e420b895eb2b8e4006a6a76a4ab02084882bc05",
     ),
 ];
 
@@ -96,7 +97,11 @@ fn main() {
     }
 
     let slang = match env::var_os("REDSLANG_SLANG_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
+        Some(dir) => {
+            // A rebuilt Slang in the same directory must relink everything that uses it.
+            println!("cargo:rerun-if-changed={}", Path::new(&dir).display());
+            PathBuf::from(dir)
+        }
         None => prebuilt().unwrap_or_else(|message| fail(&message)),
     };
     let include = slang.join("include");
@@ -109,6 +114,10 @@ fn main() {
         ));
     }
 
+    // build-slang.sh writes the release plus a hash of the patches it applied.
+    let build = fs::read_to_string(slang.join("VERSION"))
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_else(|_| SLANG_VERSION.to_owned());
     cc::Build::new()
         .cpp(true)
         .std("c++17")
@@ -118,6 +127,7 @@ fn main() {
             "REDSLANG_SLANG_VERSION",
             format!("\"{SLANG_VERSION}\"").as_str(),
         )
+        .define("REDSLANG_SLANG_BUILD", format!("\"{build}\"").as_str())
         .warnings(false)
         .compile("redslang_shim");
 
@@ -157,7 +167,10 @@ fn prebuilt_key() -> Result<String, String> {
 
 fn prebuilt() -> Result<PathBuf, String> {
     let key = prebuilt_key()?;
-    let Some((_, sha256)) = PREBUILT.iter().find(|(k, _)| *k == key) else {
+    let Some((_, sha256)) = PREBUILT
+        .iter()
+        .find(|(k, sha256)| *k == key && !sha256.is_empty())
+    else {
         return Err(format!(
             "no prebuilt static Slang {SLANG_VERSION} for {key}. Build one with \
              scripts/build-slang.sh from https://github.com/argon-chat/redslangc and point \

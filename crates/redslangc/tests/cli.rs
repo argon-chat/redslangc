@@ -70,7 +70,7 @@ fn version_names_both_versions() {
     let out = redslangc().arg("--version").output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
-        text.contains(env!("CARGO_PKG_VERSION")) && text.contains("Slang 2026.12"),
+        text.contains(env!("CARGO_PKG_VERSION")) && text.contains("Slang 2026.23.1"),
         "{text}"
     );
 }

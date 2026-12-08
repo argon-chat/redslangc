@@ -305,7 +305,7 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
 
 extern "C" {
 
-const char* rs_slang_version(void) { return SLANG_TAG_VERSION; }
+const char* rs_slang_version(void) { return REDSLANG_SLANG_BUILD; }
 
 int32_t rs_global_session_create(void** out) {
     *out = nullptr;

@@ -237,17 +237,28 @@ anything else, build Slang yourself as described below.
 
 ## Slang
 
-The pinned version is Slang **2026.12**. `crates/redslang/build.rs` downloads
-`slang-2026.12-<target>.tar.gz` from this repository's
-[`slang-v2026.12` release](https://github.com/argon-chat/redslangc/releases/tag/slang-v2026.12),
+The pinned version is Slang **2026.23.1** with the patches in `patches/slang`.
+`crates/redslang/build.rs` downloads `slang-2026.23.1-<target>.tar.gz` from this repository's
+[`slang-v2026.23.1` release](https://github.com/argon-chat/redslangc/releases/tag/slang-v2026.23.1),
 checks it against the sha256 in its `PREBUILT` table and unpacks it into `$CARGO_HOME/redslang`
 (`REDSLANG_CACHE_DIR` overrides the location). Nothing is downloaded on docs.rs.
 
+The patches make the WGSL backend write what naga accepts: `acceleration_structure` and
+`ray_query`, `RayQuery` methods as naga's ray query builtins, and the `enable` directives these
+and `binding_array` need (`wgpu_ray_query`, `wgpu_binding_array`). Tint rejects those
+directives, so WGSL that uses resource arrays or ray queries is for naga only. A `RayQuery`
+must be a local variable, and arrays of acceleration structures are refused until naga can
+index them. A module function can ask for any other directive with Slang's
+`__wgsl_extension(name)` modifier; every shader that calls it gets `enable name;`. Each patch
+starts with a description of what it changes, the archives carry them under
+`licenses/slang-patches`, and their `VERSION` (like `redslangc --version`) reads
+`2026.23.1+redslang.<hash of the patches>`.
+
 To build offline, or against your own Slang, point `REDSLANG_SLANG_DIR` at a directory made by
-`scripts/build-slang.sh`:
+`scripts/build-slang.sh`, which applies the patches:
 
 ```
-scripts/build-slang.sh v2026.12 /tmp/slang-work /opt/slang-static md
+scripts/build-slang.sh v2026.23.1 /tmp/slang-work /opt/slang-static md
 REDSLANG_SLANG_DIR=/opt/slang-static cargo build
 ```
 
@@ -256,11 +267,13 @@ runtime (`mt` to match `+crt-static`, `md` otherwise). It needs git, CMake and N
 
 To move to a new Slang release:
 
-1. Run the [slang prebuilt](https://github.com/argon-chat/redslangc/actions/workflows/slang.yml)
+1. Rebase `patches/slang` onto the new tag (apply them to a checkout, fix what does not apply,
+   `git format-patch` them back) and drop the ones upstream has taken.
+2. Run the [slang prebuilt](https://github.com/argon-chat/redslangc/actions/workflows/slang.yml)
    workflow with the new tag. It builds every platform and publishes the `slang-<tag>` release.
-2. Update `SLANG_VERSION`, `RELEASE_URL` and the `PREBUILT` hashes in `crates/redslang/build.rs`
+3. Update `SLANG_VERSION`, `RELEASE_URL` and the `PREBUILT` hashes in `crates/redslang/build.rs`
    from the release's `SHA256SUMS`.
-3. Run the tests. `shim/shim.cpp` refuses headers of any other version at compile time, and is
+4. Run the tests. `shim/shim.cpp` refuses headers of any other version at compile time, and is
    the only code that talks to Slang's C++ API.
 
 ## License

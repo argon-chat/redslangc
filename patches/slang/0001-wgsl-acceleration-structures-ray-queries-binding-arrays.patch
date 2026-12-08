@@ -1,0 +1,137 @@
+Subject: [PATCH 1/2] WGSL: acceleration structures, ray queries and binding arrays for naga
+
+The WGSL emitter wrote no type for a RaytracingAccelerationStructure (`var tlas : ;`) and never
+asked for the `enable` directives naga needs. Name acceleration structures and ray queries the
+way naga's `wgpu_ray_query` extension spells them, and enable that extension when either type
+is emitted. Every `binding_array` (arrays of textures and samplers) enables
+`wgpu_binding_array`, without which naga rejects it.
+
+`wgpu_*` directives are naga (wgpu) extensions that Tint rejects, so with this patch every
+shader that uses a resource array or a ray query is WGSL for naga only. Upstream, this needs a
+way to tell the two WGSL consumers apart.
+
+An array of acceleration structures is refused (E56110). naga would take it as a
+`binding_array<acceleration_structure>`, but naga 31.0.1 panics validating a non-constant
+index into one (`unreachable!` in valid/analyzer.rs), so it stays an error until naga handles
+it. Arrays of constant buffers are left as they were.
+
+Applied by redslangc's scripts/build-slang.sh on top of Slang v2026.23.1.
+
+diff --git a/source/slang/emission/slang-emit-wgsl.cpp b/source/slang/emission/slang-emit-wgsl.cpp
+index a853eb1..fc8dd78 100644
+--- a/source/slang/emission/slang-emit-wgsl.cpp
++++ b/source/slang/emission/slang-emit-wgsl.cpp
+@@ -299,12 +299,22 @@ void WGSLSourceEmitter::emitStructDeclarationSeparatorImpl()
+ 
+ // WGSL cannot use a texture or a sampler as an `array` element; an array of them is a
+ // `binding_array`. Tint accepts a sized `binding_array` of sampled textures (the
+-// `sized_binding_array` language feature); naga also accepts unsized ones and samplers.
++// `sized_binding_array` language feature); naga also accepts unsized ones and samplers,
++// behind `enable wgpu_binding_array;`.
+ static bool isBindingArrayElementType(IRInst* elementType)
+ {
+     return as<IRTextureTypeBase>(elementType) || as<IRSamplerStateTypeBase>(elementType);
+ }
+ 
++static bool isArrayOfAccelerationStructures(IRType* type)
++{
++    if (!as<IRArrayTypeBase>(type))
++        return false;
++    while (auto arrayType = as<IRArrayTypeBase>(type))
++        type = arrayType->getElementType();
++    return as<IRRaytracingAccelerationStructureType>(type) != nullptr;
++}
++
+ static bool isPowerOf2(const uint32_t n)
+ {
+     return (n != 0U) && ((n - 1U) & n) == 0U;
+@@ -656,7 +666,7 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+     case kIROp_ArrayType:
+         {
+             if (isBindingArrayElementType(type->getOperand(0)))
+-                m_writer->emit("binding_");
++                emitBindingArrayPrefix();
+             m_writer->emit("array<");
+             emitType((IRType*)type->getOperand(0));
+             m_writer->emit(", ");
+@@ -667,7 +677,7 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+     case kIROp_UnsizedArrayType:
+         {
+             if (isBindingArrayElementType(type->getOperand(0)))
+-                m_writer->emit("binding_");
++                emitBindingArrayPrefix();
+             m_writer->emit("array<");
+             emitType((IRType*)type->getOperand(0));
+             m_writer->emit(">");
+@@ -756,6 +766,15 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+         }
+         return;
+ 
++    case kIROp_RaytracingAccelerationStructureType:
++        _requireExtension(toSlice("wgpu_ray_query"));
++        m_writer->emit("acceleration_structure");
++        return;
++    case kIROp_RayQueryType:
++        _requireExtension(toSlice("wgpu_ray_query"));
++        m_writer->emit("ray_query");
++        return;
++
+     case kIROp_AtomicType:
+         {
+             m_writer->emit("atomic<");
+@@ -911,6 +930,11 @@ void WGSLSourceEmitter::emitVarKeywordImpl(IRType* type, IRInst* varDecl)
+         // Arrays of constant buffers should use the uniform keyword.
+         m_writer->emit("<uniform>");
+     }
++    else if (isArrayOfAccelerationStructures(type))
++    {
++        diagnoseOnce(Diagnostics::ArrayOfAccelerationStructuresNotSupportedInWgsl{
++            .location = varDecl->sourceLoc});
++    }
+     else if (
+         type->getOp() == kIROp_ArrayType &&
+         (as<IRHLSLStructuredBufferTypeBase>((IRType*)type->getOperand(0)) ||
+@@ -2057,6 +2081,12 @@ void WGSLSourceEmitter::_requireExtension(const UnownedStringSlice& name)
+     m_extensionTracker->requireExtension(name);
+ }
+ 
++void WGSLSourceEmitter::emitBindingArrayPrefix()
++{
++    _requireExtension(toSlice("wgpu_binding_array"));
++    m_writer->emit("binding_");
++}
++
+ void WGSLSourceEmitter::handleRequiredCapabilitiesImpl(IRInst* inst)
+ {
+     for (auto decoration : inst->getDecorations())
+diff --git a/source/slang/emission/slang-emit-wgsl.h b/source/slang/emission/slang-emit-wgsl.h
+index 19f7d8f..408d2d5 100644
+--- a/source/slang/emission/slang-emit-wgsl.h
++++ b/source/slang/emission/slang-emit-wgsl.h
+@@ -94,6 +94,8 @@ private:
+ 
+     void _requireExtension(const UnownedStringSlice& name);
+ 
++    void emitBindingArrayPrefix();
++
+     bool m_f16ExtensionEnabled = false;
+ 
+     // Set when a push-constant buffer is emitted as `var<immediate>`.
+diff --git a/source/slang/slang-diagnostics.lua b/source/slang/slang-diagnostics.lua
+index feef913..fd0265b 100644
+--- a/source/slang/slang-diagnostics.lua
++++ b/source/slang/slang-diagnostics.lua
+@@ -6528,6 +6528,13 @@ err(
+     span { loc = "location", message = "SubpassInput cannot be placed inside a ParameterBlock on Metal; framebuffer fetch inputs must be direct entry-point parameters." }
+ )
+ 
++err(
++    "array-of-acceleration-structures-not-supported-in-wgsl",
++    56110,
++    "arrays of acceleration structures are not supported in WGSL",
++    span { loc = "location", message = "an array of acceleration structures would be a 'binding_array<acceleration_structure>', which naga does not support indexing yet; bind each acceleration structure on its own." }
++)
++
+ err(
+     "byte-address-buffer-sub-word-store-not-supported-in-wgsl",
+     56112,

@@ -7,7 +7,8 @@
 # On Windows run it from a shell with the MSVC environment (vcvars64 / Launch-VsDevShell).
 # Needs git, cmake, ninja and a C++17 compiler.
 #
-# patches/slang/*.patch are applied to the checkout in order; each says what it changes.
+# patches/slang/*.patch are applied to the checkout in order; each says what it changes. VERSION
+# says `<release>+redslang.<hash of the patches>`.
 set -euo pipefail
 
 tag=$1
@@ -22,6 +23,12 @@ patches="$(cd "$(dirname "$0")/.." && pwd)/patches/slang"
 if [ ! -d "$src/.git" ]; then
   git clone --quiet --depth 1 --branch "$tag" https://github.com/shader-slang/slang "$src"
 fi
+wanted=$(git -C "$src" rev-parse -q --verify "refs/tags/$tag^{commit}" || true)
+if [ -z "$wanted" ] || [ "$wanted" != "$(git -C "$src" rev-parse HEAD)" ]; then
+  echo "build-slang: $src is $(git -C "$src" describe --tags --always), not $tag;" \
+    "delete it or use another work directory" >&2
+  exit 1
+fi
 # Only what the compiler library needs. Fetched one at a time: a parallel recursive clone pulls
 # slang-rhi and friends, which is slow and runs hosted runners out of memory.
 for sub in unordered_dense miniz lz4 cmark vulkan metal-cpp fast_float spirv-headers lua; do
@@ -31,8 +38,13 @@ done
 for patch in "$patches"/*.patch; do
   # A work directory reused from an earlier run already has it.
   if git -C "$src" apply --reverse --check "$patch" 2>/dev/null; then continue; fi
-  git -C "$src" apply "$patch"
+  if ! git -C "$src" apply "$patch"; then
+    echo "build-slang: $(basename "$patch") does not apply to $src, which has other changes;" \
+      "reset it with git -C \"$src\" checkout -- . or use another work directory" >&2
+    exit 1
+  fi
 done
+version=${tag#v}+redslang.$(cat "$patches"/*.patch | git hash-object --stdin | cut -c1-8)
 
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) os=windows ;;
@@ -114,4 +126,4 @@ cp "$src/external/vulkan/LICENSE.md" "$out/licenses/vulkan-headers.txt"
 cp "$src/external/metal-cpp/LICENSE.txt" "$out/licenses/metal-cpp.txt"
 mkdir -p "$out/licenses/slang-patches"
 cp "$patches"/*.patch "$out/licenses/slang-patches/"
-echo "${tag#v}" >"$out/VERSION"
+echo "$version" >"$out/VERSION"

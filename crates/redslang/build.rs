@@ -102,6 +102,10 @@ fn main() {
         ));
     }
 
+    // build-slang.sh writes the release plus a hash of the patches it applied.
+    let build = fs::read_to_string(slang.join("VERSION"))
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_else(|_| SLANG_VERSION.to_owned());
     cc::Build::new()
         .cpp(true)
         .std("c++17")
@@ -111,6 +115,7 @@ fn main() {
             "REDSLANG_SLANG_VERSION",
             format!("\"{SLANG_VERSION}\"").as_str(),
         )
+        .define("REDSLANG_SLANG_BUILD", format!("\"{build}\"").as_str())
         .warnings(false)
         .compile("redslang_shim");
 

@@ -118,7 +118,7 @@ jobs:
           sha256sum *.tar.gz > ../built.sums
           cat ../built.sums
           ls -l
-          notes="Slang $SLANG_TAG built as static libraries for redslang (crates/redslang/build.rs downloads these). Built by the slang prebuilt workflow from https://github.com/shader-slang/slang/releases/tag/$SLANG_TAG. Slang is Apache-2.0 WITH LLVM-exception; each archive carries the licenses of everything linked in under licenses/."
+          notes="Slang $SLANG_TAG built as static libraries for redslang (crates/redslang/build.rs downloads these). This is a patched build: Slang from https://github.com/shader-slang/slang/releases/tag/$SLANG_TAG with the patches in https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/patches/slang applied, built by the slang prebuilt workflow. Each archive's VERSION names the patch set, and its licenses/ holds the patches and the licenses of everything linked in. Slang is Apache-2.0 WITH LLVM-exception."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             published=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
             for archive in *.tar.gz; do

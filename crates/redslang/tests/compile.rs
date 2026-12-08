@@ -27,7 +27,7 @@ fn validate_wgsl(code: &str) {
 
 #[test]
 fn reports_the_pinned_version() {
-    assert_eq!(slang_version(), "2026.23.1");
+    assert_eq!(slang_version().split('+').next(), Some("2026.23.1"));
 }
 
 #[test]

@@ -291,7 +291,10 @@ private:
                 float f = 0;
                 size_t len = 0;
                 if (SLANG_SUCCEEDED(a->getArgumentValueInt(j, &n))) {
-                    out_ += std::to_string(n);
+                    // Slang hands every integer back as an `int`.
+                    slang::TypeReflection* type = a->getArgumentType(j);
+                    bool unsigned_ = type && type->getScalarType() == slang::TypeReflection::ScalarType::UInt32;
+                    out_ += unsigned_ ? std::to_string(static_cast<uint32_t>(n)) : std::to_string(n);
                 } else if (SLANG_SUCCEEDED(a->getArgumentValueFloat(j, &f))) {
                     json_float(out_, f);
                 } else if (const char* s = a->getArgumentValueString(j, &len)) {

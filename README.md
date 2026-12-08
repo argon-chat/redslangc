@@ -256,7 +256,9 @@ a build that reads a shader's own declarations without parsing Slang:
 
 A declaration's `kind` is `struct`, `func`, `variable`, `namespace`, `generic`, `enum` or `module`;
 `file`, `line` and `column` point at its name. `userAttribs` are the user-defined attributes, with
-their arguments evaluated; built-in ones, whatever name a module gives them, are not listed. A
+their arguments: integer expressions evaluated, strings, and float literals (Slang does not fold
+a float expression, which reads as `null`). Built-in attributes, whatever name a module gives
+them, are not listed. A
 variable's `type` is the full name through `typedef`s and `typealias`es, and a function's
 children are its parameters. `--interface NAME` (`"interface": [...]`), repeatable, lists under a
 struct's `conforms` the named interfaces it implements. A compile that fails after its modules

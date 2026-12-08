@@ -333,6 +333,16 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
     let generate = |wgsl: &str, parse, request| {
         codegen::run(wgsl, parse, request).map_err(|e| Failure::usage(format!("codegen: {e}")))
     };
+    // A request sets these past clap, which checks the same rules for the flags.
+    if (cli.wgsl_reflection || cli.declarations) && (cli.output.is_some() || cli.out_dir.is_some())
+    {
+        return Err(Failure::usage(
+            "wgsl-reflection and declarations are JSON output; leave out -o and --out-dir",
+        ));
+    }
+    if !cli.interfaces.is_empty() && !cli.declarations {
+        return Err(Failure::usage("interface needs declarations"));
+    }
     if let Some((wgsl, parse, request)) = &codegen {
         if cli.output.is_some() || cli.out_dir.is_some() {
             return Err(Failure::usage(
@@ -355,16 +365,6 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
             print_json(&out)?;
             return Ok(if ok { 0 } else { EXIT_COMPILE_ERROR });
         }
-    }
-    // A request sets these past clap, which checks the same rules for the flags.
-    if (cli.wgsl_reflection || cli.declarations) && (cli.output.is_some() || cli.out_dir.is_some())
-    {
-        return Err(Failure::usage(
-            "wgsl-reflection and declarations are JSON output; leave out -o and --out-dir",
-        ));
-    }
-    if !cli.interfaces.is_empty() && !cli.declarations {
-        return Err(Failure::usage("interface needs declarations"));
     }
     let source = sources.source.expect("checked above");
     if cli.output.is_some() && cli.targets.len() > 1 {

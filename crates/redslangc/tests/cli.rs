@@ -577,6 +577,11 @@ fn codegen_takes_wgsl_without_a_source() {
     assert_eq!(main["workgroup-size"], serde_json::json!([4, 1, 1]));
     assert_eq!(main["spirv"].as_array().unwrap().len(), 1);
     assert!(main.get("dxil").is_none());
+
+    let mut interfaces = request.clone();
+    interfaces["interface"] = serde_json::json!(["I"]);
+    let (out, _) = codegen(&interfaces, &[]);
+    assert_eq!(out.status.code(), Some(2), "interface needs declarations");
 }
 
 #[test]

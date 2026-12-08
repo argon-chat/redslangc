@@ -426,13 +426,13 @@ const ALIASES: &str = r#"
     struct WorkgroupAttribute { int x; int y = 1; int z = 1; };
     __attributeTarget(VarDeclBase)
     attribute_syntax [Texels(format : String)] : WGSLFormatAttribute;
-    [__AttributeUsage(_AttributeTargets.Var)] struct ScaleAttribute { float s; };
+    [__AttributeUsage(_AttributeTargets.Var)] struct ScaleAttribute { float s; }; [__AttributeUsage(_AttributeTargets.Var)] struct CountAttribute { uint n; };
     interface IKernel { void run(uint3 id); };
     [Workgroup(4, 4)]
     struct Blur : IKernel { float radius; void run(uint3 id) {} };
     namespace inner { struct Other : IKernel { void run(uint3 id) {} }; }
     typedef SamplerComparisonState Shadow;
-    struct Lights { Shadow shadow; [Scale(0.00000001)] float bias; };
+    struct Lights { [Count(4294967295u)] Shadow shadow; [Scale(0.00000001)] float bias; };
 
     ConstantBuffer<Blur> blur;
     [Texels("rgba8unorm")] WTexture2D<float4> image;
@@ -559,6 +559,10 @@ fn declarations_say_where_each_one_is_written() {
         "shadow",
     );
     assert_eq!(shadow["type"], "SamplerComparisonState");
+    assert_eq!(
+        shadow["userAttribs"],
+        serde_json::json!([{"name": "Count", "arguments": [4294967295u32]}])
+    );
     let bias = named(
         named(decls, "Lights")["children"].as_array().unwrap(),
         "bias",

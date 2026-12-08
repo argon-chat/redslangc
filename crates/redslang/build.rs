@@ -51,27 +51,27 @@ const RELEASE_URL: &str =
 const PREBUILT: &[(&str, &str)] = &[
     (
         "x86_64-pc-windows-msvc-mt",
-        "22e430e698b1d263773bd6a3d890c49632dae82d1709c80f959077689dffc3bc",
+        "dc36c36efac23fc0dac3729f2d730a91ba557138edacb1f4aaed6a67f7b6125b",
     ),
     (
         "x86_64-pc-windows-msvc-md",
-        "3b884e9598c9bb52b584afa78ffa36dbda5a3d410626a68022821d79415e408a",
+        "3824c40eaff4cf66c0e11ea5af5019568a828cf9c250f7df4382dc6542455cd3",
     ),
     (
         "x86_64-unknown-linux-gnu",
-        "8ca3ccc915b8c8c83f320b2ac2dee489aef7b4327bfbcf97a188c9c6728da598",
+        "ada66a571b1d0f26978f5f1aa27579097e333d472967b3ea674da7719024c094",
     ),
     (
         "aarch64-unknown-linux-gnu",
-        "9a0241ca97f84489302f3f9375585a71dfa4709859c7ff6c21419094541d54d2",
+        "3730750adebaec1ae5c998e9d1f05bcbc261f66d8ca6965488954975a4cf25e6",
     ),
     (
         "aarch64-apple-darwin",
-        "415937c7fcbaf1ab5966490d27d2a6158e4c5c05f00ae72c01fcf04bc7bb56e8",
+        "4b47eefde7ac3e6152907eb3ff0843fd0b15ff8c9f5901e2a5150cb481adadd1",
     ),
     (
         "x86_64-apple-darwin",
-        "9a2dab25d28c989f40e1e2abbaa3f978a4244e02118fd2e9df1e23a93f16c442",
+        "7702e795d020f20ef0d405554e03810c88fd68a2d8f63469ef07b3f8bade0ed2",
     ),
 ];
 

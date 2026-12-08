@@ -554,6 +554,7 @@ fn malformed_codegen_requests_are_usage_errors() {
         Some(2)
     );
     assert_eq!(with(&|c| c["layout"]["immediatesize"] = 16.into()), Some(2));
+    assert_eq!(with(&|c| c["shader-model"] = "5.0".into()), Some(2));
     assert_eq!(
         with(&|c| c["entry-points"] = serde_json::json!(["nowhere"])),
         Some(2)
@@ -613,6 +614,29 @@ fn dxc_comes_from_beside_the_program_or_where_it_is_named() {
         &request.to_string(),
     ));
     assert!(given.0 && given.1 > 0, "{given:?}");
+}
+
+#[test]
+fn dxil_facts_name_the_shader_model_and_compiler_the_blobs_were_built_with() {
+    let facts = |model: &str| {
+        let request = serde_json::json!({"source": BLOCKS, "codegen": {
+            "layout": blocks_layout(), "backends": ["dxil"], "shader-model": model,
+        }});
+        let (out, v) = codegen(&request, &[]);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        let built = v["codegen"]["unavailable"].get("dxil").is_none();
+        (built, v["codegen"]["targets"]["dxil"].clone())
+    };
+    let (built, dxc) = facts("6.5");
+    assert_eq!(dxc["shader-model"], "6.5");
+    assert!(dxc["arguments"].is_array() && dxc.get("fxc-flags").is_none());
+    if built {
+        assert!(dxc["dxc"].is_string());
+    }
+    let (built, fxc) = facts("5.1");
+    assert_eq!(built, cfg!(windows));
+    assert_eq!(fxc["shader-model"], "5.1");
+    assert!(fxc["fxc-flags"].is_array() && fxc.get("arguments").is_none());
 }
 
 /// The dxcompiler the library finds on its own in a debug build.

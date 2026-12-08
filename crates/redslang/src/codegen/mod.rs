@@ -18,7 +18,8 @@ use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use naga::{AddressSpace, Module, ShaderStage, TypeInner};
 use sha2::{Digest, Sha256};
 
-pub use dxc::{DXC_VARIABLE, Dxc};
+pub use dxc::{DXC_VARIABLE, Dxc, FXC_FLAGS, Fxc};
+pub use hlsl::ShaderModel;
 pub use metal::{MACOS_MIN, MSL_VERSION};
 
 /// The naga release the blobs are translated with, as pinned in this crate's manifest.
@@ -27,7 +28,7 @@ pub const NAGA_VERSION: &str = "31.0.1";
 /// Version of the binding maps copied from wgpu-hal; bumped whenever they change.
 pub const BINDING_SCHEME: u32 = 1;
 
-/// The DXIL shader model, with 16-bit types off.
+/// The DXIL shader model when a request names none, with 16-bit types off.
 const HLSL_SHADER_MODEL: hlsl::ShaderModel = hlsl::ShaderModel::V6_0;
 
 /// DXC arguments besides `-E` and `-T`: wgpu-hal's, without debug information.
@@ -693,6 +694,24 @@ impl Shader {
         fragment_inputs: Option<&[u32]>,
         multisampled: bool,
     ) -> Result<(String, String), String> {
+        self.hlsl_at(
+            layout,
+            entry_point,
+            fragment_inputs,
+            multisampled,
+            HLSL_SHADER_MODEL,
+        )
+    }
+
+    /// [`Shader::hlsl`] for `shader_model`.
+    pub fn hlsl_at(
+        &self,
+        layout: &PipelineLayout,
+        entry_point: &str,
+        fragment_inputs: Option<&[u32]>,
+        multisampled: bool,
+        shader_model: hlsl::ShaderModel,
+    ) -> Result<(String, String), String> {
         let (module, info, stage) = self.processed(entry_point)?;
         let reader = match (stage, fragment_inputs) {
             (ShaderStage::Vertex, Some(locations)) => Some(fragment_reading(locations)?),
@@ -701,7 +720,7 @@ impl Shader {
         let fragment = reader.as_ref().map(|m| {
             hlsl::FragmentEntryPoint::new(m, FRAGMENT_READER).expect("the reader has the entry")
         });
-        let options = maps::hlsl_options(layout, HLSL_SHADER_MODEL);
+        let options = maps::hlsl_options(layout, shader_model);
         let pipeline = hlsl::PipelineOptions {
             entry_point: Some((stage, entry_point.to_owned())),
             multisampled,
@@ -878,6 +897,8 @@ pub struct Request {
     pub text: bool,
     /// The `dxcompiler` library to use instead of searching [`Dxc::search_paths`].
     pub dxc: Option<PathBuf>,
+    /// The DXIL shader model; 6.0 when `None`. 5.1 is DXBC, which FXC compiles on Windows.
+    pub shader_model: Option<hlsl::ShaderModel>,
 }
 
 /// The pipeline facts a blob was built for.
@@ -1050,12 +1071,21 @@ pub fn generate(shader: &Shader, request: &Request) -> Result<Output, Error> {
         .map(|ep| vertex_plan(&all, ep, request.vertex.get(&ep.name)))
         .collect::<Result<Vec<_>, Error>>()?;
 
+    let shader_model = request.shader_model.unwrap_or(HLSL_SHADER_MODEL);
+    let fxc = shader_model < hlsl::ShaderModel::V6_0;
+    if fxc && shader_model != hlsl::ShaderModel::V5_1 {
+        return Err(Error::Request(format!(
+            "shader model {} is not built; 5.1 or 6.0 and later are",
+            shader_model.to_str()
+        )));
+    }
     let mut unavailable = Vec::new();
     let mut dxc = None;
     if backends.contains(&Backend::Dxil) {
-        let loaded = match &request.dxc {
-            Some(path) => Dxc::load_from(path),
-            None => Dxc::load(),
+        let loaded = match (&request.dxc, fxc) {
+            (_, true) => Fxc::load().map(DxilCompiler::Fxc),
+            (Some(path), false) => Dxc::load_from(path).map(DxilCompiler::Dxc),
+            (None, false) => Dxc::load().map(DxilCompiler::Dxc),
         };
         match loaded {
             Ok(loaded) => dxc = Some(loaded),
@@ -1119,7 +1149,7 @@ pub fn generate(shader: &Shader, request: &Request) -> Result<Output, Error> {
             let profile = format!(
                 "{}_{}",
                 hlsl::shader_stage_to_hlsl_str(shader.entry(name)?.1.stage),
-                HLSL_SHADER_MODEL.to_str()
+                shader_model.to_str()
             );
             let variants: Vec<(BlobKey, Option<&[u32]>, bool)> = match ep.stage {
                 Stage::Vertex => dx12_inputs
@@ -1141,9 +1171,14 @@ pub fn generate(shader: &Shader, request: &Request) -> Result<Output, Error> {
             for (key, inputs, multisampled) in variants {
                 let mut text = None;
                 let built = shader
-                    .hlsl(&request.layout, name, inputs, multisampled)
+                    .hlsl_at(&request.layout, name, inputs, multisampled, shader_model)
                     .and_then(|(source, function)| {
-                        let code = dxc.compile(&source, &function, &profile, DXC_ARGUMENTS);
+                        let code = match dxc {
+                            DxilCompiler::Dxc(dxc) => {
+                                dxc.compile(&source, &function, &profile, DXC_ARGUMENTS)
+                            }
+                            DxilCompiler::Fxc(fxc) => fxc.compile(&source, &function, &profile),
+                        };
                         text = Some(source);
                         Ok((code?, function))
                     });
@@ -1193,8 +1228,8 @@ pub fn generate(shader: &Shader, request: &Request) -> Result<Output, Error> {
                 )),
                 Backend::Dxil => {
                     let mut facts =
-                        maps::hlsl_facts(&maps::hlsl_options(&request.layout, HLSL_SHADER_MODEL));
-                    if let Some(dxc) = &dxc {
+                        maps::hlsl_facts(&maps::hlsl_options(&request.layout, shader_model), fxc);
+                    if let Some(DxilCompiler::Dxc(dxc)) = &dxc {
                         facts.push(("dxc", Fact::Text(dxc.version().to_owned())));
                     }
                     facts
@@ -1216,6 +1251,12 @@ pub fn generate(shader: &Shader, request: &Request) -> Result<Output, Error> {
         unavailable,
         entry_points,
     })
+}
+
+/// DXC for shader model 6, FXC for 5.1.
+enum DxilCompiler {
+    Dxc(Dxc),
+    Fxc(Fxc),
 }
 
 type VertexPlan = (Vec<Option<Vec<u32>>>, Vec<MetalVertex>);

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use redslang::codegen::{
     self as cg, Backend, BindingEntry, BindingType, BlobKey, Fact, MetalVertex, NoBlob,
-    StorageAccess, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    ShaderModel, StorageAccess, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -35,6 +35,8 @@ pub struct CodegenRequest {
     vertex: BTreeMap<String, Vertex>,
     #[serde(default)]
     text: bool,
+    /// The DXIL shader model, `5.1` or `6.0` to `6.9`; `6.0` when absent.
+    shader_model: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -235,6 +237,23 @@ fn binding_type(e: &Entry) -> Result<BindingType, String> {
     })
 }
 
+fn shader_model(name: &str) -> Option<ShaderModel> {
+    Some(match name {
+        "5.1" => ShaderModel::V5_1,
+        "6.0" => ShaderModel::V6_0,
+        "6.1" => ShaderModel::V6_1,
+        "6.2" => ShaderModel::V6_2,
+        "6.3" => ShaderModel::V6_3,
+        "6.4" => ShaderModel::V6_4,
+        "6.5" => ShaderModel::V6_5,
+        "6.6" => ShaderModel::V6_6,
+        "6.7" => ShaderModel::V6_7,
+        "6.8" => ShaderModel::V6_8,
+        "6.9" => ShaderModel::V6_9,
+        _ => return None,
+    })
+}
+
 fn vertex_buffer(b: &VertexBuffer) -> Result<VertexBufferLayout, String> {
     let step_mode = match b.step_mode.as_deref().unwrap_or("vertex") {
         "vertex" => VertexStepMode::Vertex,
@@ -330,6 +349,15 @@ impl CodegenRequest {
             vertex,
             text: self.text,
             dxc,
+            shader_model: self
+                .shader_model
+                .as_deref()
+                .map(|name| {
+                    shader_model(name).ok_or_else(|| {
+                        format!("unknown shader model `{name}`: give 5.1, or 6.0 to 6.9")
+                    })
+                })
+                .transpose()?,
         };
         Ok((parse, request))
     }
@@ -388,7 +416,10 @@ pub fn run(
         .iter()
         .map(|(b, why)| {
             let mut why = why.clone();
-            if *b == Backend::Dxil && request.dxc.is_none() {
+            if *b == Backend::Dxil
+                && request.dxc.is_none()
+                && request.shader_model != Some(ShaderModel::V5_1)
+            {
                 why.push_str(", or pass --dxc PATH");
             }
             (b.name().to_owned(), json!(why))

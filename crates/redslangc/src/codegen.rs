@@ -416,7 +416,10 @@ pub fn run(
         .iter()
         .map(|(b, why)| {
             let mut why = why.clone();
-            if *b == Backend::Dxil && request.dxc.is_none() {
+            if *b == Backend::Dxil
+                && request.dxc.is_none()
+                && request.shader_model != Some(ShaderModel::V5_1)
+            {
                 why.push_str(", or pass --dxc PATH");
             }
             (b.name().to_owned(), json!(why))

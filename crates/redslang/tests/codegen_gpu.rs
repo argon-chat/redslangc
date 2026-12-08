@@ -52,6 +52,12 @@ fn skip(backend: &str, why: &str) -> Option<Gpu> {
     None
 }
 
+/// The DX12 tests crash with an access violation when they run at once on the software adapter.
+fn dx12_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1236,6 +1242,7 @@ impl std::fmt::Debug for Pass {
 
 #[test]
 fn dx12_matches_wgpu_hal() {
+    let _serial = dx12_serial();
     let Some(gpu) = gpu(wgpu::Backends::DX12, "dx12") else {
         return;
     };
@@ -1244,6 +1251,7 @@ fn dx12_matches_wgpu_hal() {
 
 #[test]
 fn dx12_at_shader_model_6_5_matches_wgpu_hal() {
+    let _serial = dx12_serial();
     let Some(gpu) = gpu_at(
         wgpu::Backends::DX12,
         "dx12",
@@ -1259,6 +1267,7 @@ fn dx12_at_shader_model_6_5_matches_wgpu_hal() {
 #[cfg(windows)]
 #[test]
 fn dx12_at_shader_model_5_1_matches_wgpu_hal_with_fxc() {
+    let _serial = dx12_serial();
     let Some(gpu) = gpu_at(wgpu::Backends::DX12, "dx12", None) else {
         return;
     };

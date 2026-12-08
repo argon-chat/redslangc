@@ -78,9 +78,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.rustflags }}
-      - if: runner.os == 'Windows'
-        shell: bash
-        run: for t in dx12_matches dx12_at_shader_model_6_5 dx12_at_shader_model_5_1; do cargo test --locked -p redslang --features codegen --test codegen_gpu $t -- --nocapture --test-threads=1 2>&1 | grep -v LNK4099 | tail -40 || true; done
       - run: cargo test --locked --workspace
 
   docs:

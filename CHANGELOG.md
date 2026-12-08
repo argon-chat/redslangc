@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-08)
 
 - `codegen` takes a `shader-model` for the DXIL blobs, `6.0` to `6.9`, or `5.1` for DXBC that
   FXC compiles on Windows; wgpu's DXIL passthrough runs both. The tests compare the 6.5 and the

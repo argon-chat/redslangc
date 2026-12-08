@@ -18,7 +18,7 @@ fn refusal(request: Request) -> u32 {
         .unwrap()
         .compile(&request.target(Target::Wgsl))
         .unwrap_err();
-    let Error::Compile(diagnostics) = err else {
+    let Error::Compile { diagnostics, .. } = err else {
         panic!("{err}")
     };
     diagnostics

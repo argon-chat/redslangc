@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0 (2026-12-09)
+
+- `--declarations` (`declarations` in a request) adds what every loaded module declares: each
+  declaration's kind, name, file, line and column, user-defined attributes with their evaluated
+  arguments, a variable's type through aliases and a function's parameters.
+  `--interface NAME` (`interface`) lists the named interfaces each struct implements.
+  `Request::declarations` and `Request::interface` ask for the same, and `Output::declarations`
+  holds it.
+- `Error::Compile` is a struct variant, `{ diagnostics, declarations }`: a compile that fails
+  after its modules load keeps their declarations, and the JSON output of a failed request
+  carries them.
+- A Slang patch (`patches/slang/0003-…`) makes a name a module gives a built-in attribute with
+  `attribute_syntax` stand for it per target: one name can be a built-in attribute on functions
+  and a user-defined one on structs. `WGSLFormatAttribute` and `[wgsl_format]` take WGSL's texel
+  format names (`rgba8unorm`), so a module can name `[format]` in WGSL's spelling.
+- A read-write storage texture in a format WGSL only reads or writes is refused at its
+  declaration, naming the format (E56106 named no file).
+- Slang's reflection JSON says `"shadow": true` for a depth texture.
+- The prebuilt Slang release is named after the patch set,
+  `slang-v2026.23.1-<hash of the patches>`, so older redslang versions keep the archives they pin.
+
 ## 0.4.0 (2026-12-09)
 
 - `--wgsl-reflection` (`wgsl-reflection` in a request) adds what naga reads of the WGSL target:

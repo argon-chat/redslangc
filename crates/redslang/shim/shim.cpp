@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <string>
@@ -31,7 +33,13 @@ extern "C" {
 typedef int32_t (*rs_read_fn)(void* user, const char* path, const uint8_t** data, size_t* len);
 typedef void (*rs_sink_fn)(void* user, uint32_t kind, size_t index, const void* data, size_t len);
 
-enum : uint32_t { RS_DIAGNOSTICS = 0, RS_CODE = 1, RS_REFLECTION = 2, RS_MESSAGE = 3 };
+enum : uint32_t {
+    RS_DIAGNOSTICS = 0,
+    RS_CODE = 1,
+    RS_REFLECTION = 2,
+    RS_MESSAGE = 3,
+    RS_DECLARATIONS = 4
+};
 enum : int32_t { RS_OK = 0, RS_COMPILE_FAILED = 1, RS_INVALID = 2, RS_SLANG_FAILED = 3 };
 
 struct rs_target {
@@ -64,6 +72,9 @@ struct rs_request {
     uint8_t line_directives;
     uint8_t reflection;
     uint8_t warnings_as_errors;
+    uint8_t declarations;
+    const char* const* interfaces;
+    size_t interface_count;
     rs_read_fn read;
     void* read_user;
 };
@@ -165,6 +176,195 @@ struct Sink {
     }
 };
 
+void json_string(std::string& out, const char* s, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    out += '"';
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += static_cast<char>(c);
+        } else if (c < 0x20) {
+            out += "\\u00";
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    out += '"';
+}
+
+void json_string(std::string& out, const char* s) { json_string(out, s ? s : "", s ? std::strlen(s) : 0); }
+
+// Nine significant digits round-trip a float; the host's locale may write a decimal comma.
+void json_float(std::string& out, float f) {
+    if (!std::isfinite(f)) {
+        out += "null";
+        return;
+    }
+    char text[32];
+    int n = std::snprintf(text, sizeof text, "%.9g", static_cast<double>(f));
+    for (int i = 0; i < n; ++i) out += text[i] == ',' ? '.' : text[i];
+}
+
+// The declarations of the modules a compile loaded, as JSON: each declaration's kind, name, where
+// it is written, its user-defined attributes in the shape Slang's reflection JSON gives them, a
+// variable's type, and which of the requested interfaces a struct conforms to.
+class Declarations {
+public:
+    Declarations(slang::ISession* session, slang::ProgramLayout* layout, const rs_request& req)
+        : session_(session), layout_(layout) {
+        for (size_t i = 0; layout && i < req.interface_count; ++i) {
+            if (slang::TypeReflection* t = layout->findTypeByName(req.interfaces[i])) {
+                interfaces_.push_back({req.interfaces[i], t});
+            }
+        }
+    }
+
+    std::string modules() {
+        out_ = "{\"modules\":[";
+        SlangInt count = session_->getLoadedModuleCount();
+        for (SlangInt i = 0; i < count; ++i) {
+            slang::IModule* module = session_->getLoadedModule(i);
+            if (i) out_ += ',';
+            out_ += "{\"name\":";
+            json_string(out_, module->getName());
+            out_ += ",\"file\":";
+            json_string(out_, module->getFilePath());
+            out_ += ",\"declarations\":";
+            children(module->getModuleReflection());
+            out_ += '}';
+        }
+        out_ += "]}";
+        return std::move(out_);
+    }
+
+private:
+    struct Interface {
+        const char* name;
+        slang::TypeReflection* type;
+    };
+
+    static const char* kind_name(slang::DeclReflection::Kind kind) {
+        using K = slang::DeclReflection::Kind;
+        switch (kind) {
+        case K::Struct: return "struct";
+        case K::Func: return "func";
+        case K::Module: return "module";
+        case K::Generic: return "generic";
+        case K::Variable: return "variable";
+        case K::Namespace: return "namespace";
+        case K::Enum: return "enum";
+        default: return nullptr;
+        }
+    }
+
+    void children(slang::DeclReflection* decl) {
+        out_ += '[';
+        bool first = true;
+        unsigned count = decl ? decl->getChildrenCount() : 0;
+        for (unsigned i = 0; i < count; ++i) {
+            slang::DeclReflection* child = decl->getChild(i);
+            if (!child || !kind_name(child->getKind())) continue;
+            if (!first) out_ += ',';
+            first = false;
+            declaration(child);
+        }
+        out_ += ']';
+    }
+
+    template <typename T>
+    void attributes(T* owner) {
+        unsigned count = owner ? owner->getUserAttributeCount() : 0;
+        if (!count) return;
+        out_ += ",\"userAttribs\":[";
+        for (unsigned i = 0; i < count; ++i) {
+            slang::UserAttribute* a = owner->getUserAttributeByIndex(i);
+            if (i) out_ += ',';
+            out_ += "{\"name\":";
+            json_string(out_, a->getName());
+            out_ += ",\"arguments\":[";
+            for (uint32_t j = 0; j < a->getArgumentCount(); ++j) {
+                if (j) out_ += ',';
+                int n = 0;
+                float f = 0;
+                size_t len = 0;
+                if (SLANG_SUCCEEDED(a->getArgumentValueInt(j, &n))) {
+                    // Slang hands every integer back as an `int`.
+                    slang::TypeReflection* type = a->getArgumentType(j);
+                    bool unsigned_ = type && type->getScalarType() == slang::TypeReflection::ScalarType::UInt32;
+                    out_ += unsigned_ ? std::to_string(static_cast<uint32_t>(n)) : std::to_string(n);
+                } else if (SLANG_SUCCEEDED(a->getArgumentValueFloat(j, &f))) {
+                    json_float(out_, f);
+                } else if (const char* s = a->getArgumentValueString(j, &len)) {
+                    json_string(out_, s, len);
+                } else {
+                    out_ += "null";
+                }
+            }
+            out_ += "]}";
+        }
+        out_ += ']';
+    }
+
+    void type_name(slang::TypeReflection* type) {
+        ComPtr<slang::IBlob> name;
+        if (!type || SLANG_FAILED(type->getFullName(name.writeRef())) || !name) return;
+        out_ += ",\"type\":";
+        json_string(out_, static_cast<const char*>(name->getBufferPointer()), name->getBufferSize());
+    }
+
+    void declaration(slang::DeclReflection* decl) {
+        using K = slang::DeclReflection::Kind;
+        K kind = decl->getKind();
+        out_ += "{\"kind\":\"";
+        out_ += kind_name(kind);
+        out_ += "\",\"name\":";
+        json_string(out_, decl->getName());
+        slang::SourceLocation at;
+        if (SLANG_SUCCEEDED(session_->getDeclSourceLocation(decl, &at)) && at.filePath) {
+            out_ += ",\"file\":";
+            json_string(out_, at.filePath);
+            out_ += ",\"line\":" + std::to_string(at.line) + ",\"column\":" + std::to_string(at.column);
+        }
+        switch (kind) {
+        case K::Func:
+            attributes(decl->asFunction());
+            break;
+        case K::Variable:
+            attributes(decl->asVariable());
+            type_name(decl->asVariable()->getType());
+            break;
+        case K::Struct: {
+            slang::TypeReflection* type = decl->getType();
+            attributes(type);
+            bool first = true;
+            for (const Interface& i : interfaces_) {
+                if (!type || !layout_->isSubType(type, i.type)) continue;
+                out_ += first ? ",\"conforms\":[" : ",";
+                first = false;
+                json_string(out_, i.name);
+            }
+            if (!first) out_ += ']';
+            break;
+        }
+        default:
+            break;
+        }
+        if (kind != K::Variable) {
+            out_ += ",\"children\":";
+            children(decl);
+        }
+        out_ += '}';
+    }
+
+    slang::ISession* session_;
+    slang::ProgramLayout* layout_;
+    std::vector<Interface> interfaces_;
+    std::string out_;
+};
+
 slang::CompilerOptionEntry int_option(slang::CompilerOptionName name, int32_t value) {
     slang::CompilerOptionEntry e;
     e.name = name;
@@ -236,6 +436,13 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         session, req.module_name, req.source_name, req.source, req.source_len, diag.writeRef());
     sink.blob(RS_DIAGNOSTICS, 0, diag);
     if (!module) return RS_COMPILE_FAILED;
+
+    if (req.declarations) {
+        diag.setNull();
+        slang::ProgramLayout* layout = req.interface_count ? module->getLayout(0, diag.writeRef()) : nullptr;
+        sink.blob(RS_DIAGNOSTICS, 0, diag);
+        sink.text(RS_DECLARATIONS, 0, Declarations(session, layout, req).modules());
+    }
 
     std::vector<ComPtr<slang::IEntryPoint>> entries;
     if (req.entry_point_count == 0) {

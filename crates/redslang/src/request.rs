@@ -284,6 +284,8 @@ pub struct Request {
     pub(crate) line_directives: bool,
     pub(crate) reflection: bool,
     pub(crate) warnings_as_errors: bool,
+    pub(crate) declarations: bool,
+    pub(crate) interfaces: Vec<String>,
 }
 
 impl Request {
@@ -304,6 +306,8 @@ impl Request {
             line_directives: true,
             reflection: true,
             warnings_as_errors: false,
+            declarations: false,
+            interfaces: Vec::new(),
         }
     }
 
@@ -388,6 +392,20 @@ impl Request {
     /// Treats every warning as an error.
     pub fn warnings_as_errors(mut self, enabled: bool) -> Self {
         self.warnings_as_errors = enabled;
+        self
+    }
+
+    /// Produces [`Output::declarations`](crate::Output::declarations): what the loaded modules
+    /// declare and where.
+    pub fn declarations(mut self, enabled: bool) -> Self {
+        self.declarations = enabled;
+        self
+    }
+
+    /// An interface, by a name the module can see, whose implementing structs the declarations
+    /// list under `conforms`.
+    pub fn interface(mut self, name: impl Into<String>) -> Self {
+        self.interfaces.push(name.into());
         self
     }
 

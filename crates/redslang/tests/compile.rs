@@ -236,7 +236,7 @@ fn errors_are_parsed_into_items() {
         .compile(&Request::new("Свет/broken.slang", source).target(Target::Wgsl))
         .unwrap_err();
     assert!(err.is_compile_error());
-    let Error::Compile(diagnostics) = err else {
+    let Error::Compile { diagnostics, .. } = err else {
         unreachable!()
     };
     let first = diagnostics
@@ -304,7 +304,7 @@ fn entry_points_by_name_and_stage() {
     let err = compiler
         .compile(&base.entry_point("missing").target(Target::Wgsl))
         .unwrap_err();
-    let Error::Compile(diagnostics) = err else {
+    let Error::Compile { diagnostics, .. } = err else {
         panic!("{err}")
     };
     assert!(
@@ -413,4 +413,250 @@ fn a_compiler_moves_between_threads() {
         compiler.compile(&glow().target(Target::Metal)).unwrap()
     });
     assert!(!handle.join().unwrap().targets[0].code.is_empty());
+}
+
+/// A module's own names for `[shader]`, `[numthreads]` and `[wgsl_format]`, where `Workgroup` on
+/// a struct is a user-defined attribute instead (patches/slang/0003).
+const ALIASES: &str = r#"
+    __attributeTarget(FuncDecl)
+    attribute_syntax [Stage(stage)] : EntryPointAttribute;
+    __attributeTarget(FuncDecl)
+    attribute_syntax [Workgroup(x: int, y: int = 1, z: int = 1)] : NumThreadsAttribute;
+    [__AttributeUsage(_AttributeTargets.Struct)]
+    struct WorkgroupAttribute { int x; int y = 1; int z = 1; };
+    __attributeTarget(VarDeclBase)
+    attribute_syntax [Texels(format : String)] : WGSLFormatAttribute;
+    [__AttributeUsage(_AttributeTargets.Var)] struct ScaleAttribute { float s; }; [__AttributeUsage(_AttributeTargets.Var)] struct CountAttribute { uint n; };
+    interface IKernel { void run(uint3 id); };
+    [Workgroup(4, 4)]
+    struct Blur : IKernel { float radius; void run(uint3 id) {} };
+    namespace inner { struct Other : IKernel { void run(uint3 id) {} }; }
+    typedef SamplerComparisonState Shadow;
+    struct Lights { [Count(4294967295u)] Shadow shadow; [Scale(0.00000001)] float bias; };
+
+    ConstantBuffer<Blur> blur;
+    [Texels("rgba8unorm")] WTexture2D<float4> image;
+    [wgsl_format("r32float")] RWTexture2D<float> depth;
+
+    [Stage("compute")]
+    [Workgroup(8, 2)]
+    void kernel(uint3 id : SV_DispatchThreadID)
+    {
+        image.Store(id.xy, float4(blur.radius));
+        depth[id.xy] = blur.radius;
+    }
+"#;
+
+#[test]
+fn an_alias_takes_precedence_over_a_struct_attribute_for_the_same_target() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = r#"
+        __attributeTarget(FuncDecl)
+        attribute_syntax [Size(x: int, y: int = 1, z: int = 1)] : NumThreadsAttribute;
+        [__AttributeUsage(_AttributeTargets.Function)]
+        struct SizeAttribute { int x; };
+        RWStructuredBuffer<uint> out;
+        [shader("compute")] [Size(4, 2)]
+        void main(uint3 id : SV_DispatchThreadID) { out[id.x] = 1; }
+    "#;
+    let output = compiler
+        .compile(&Request::new("size.slang", source).target(Target::Wgsl))
+        .unwrap();
+    let wgsl = output.get(Target::Wgsl).unwrap().text().unwrap();
+    assert!(wgsl.contains("@workgroup_size(4, 2, 1)"), "{wgsl}");
+}
+
+#[test]
+fn attributes_declared_per_target_and_wgsl_texel_formats() {
+    let mut compiler = Compiler::new().unwrap();
+    let output = compiler
+        .compile(&Request::new("aliases.slang", ALIASES).target(Target::Wgsl))
+        .unwrap();
+    let wgsl = output.get(Target::Wgsl).unwrap().text().unwrap();
+    validate_wgsl(wgsl);
+    assert!(wgsl.contains("@workgroup_size(8, 2, 1)"), "{wgsl}");
+    assert!(
+        wgsl.contains("texture_storage_2d<rgba8unorm, write>"),
+        "{wgsl}"
+    );
+    assert!(
+        wgsl.contains("texture_storage_2d<r32float, read_write>"),
+        "{wgsl}"
+    );
+    let entry = &reflection(&output, Target::Wgsl)["entryPoints"][0];
+    assert_eq!(
+        (&entry["name"], &entry["stage"]),
+        (&"kernel".into(), &"compute".into())
+    );
+
+    let unknown = compiler.compile(
+        &Request::new(
+            "format.slang",
+            ALIASES.replace("\"rgba8unorm\"", "\"rgba8\""),
+        )
+        .target(Target::Wgsl),
+    );
+    let Err(Error::Compile { diagnostics, .. }) = unknown else {
+        panic!("a Slang format name is not a WGSL texel format");
+    };
+    assert!(
+        diagnostics.raw.contains("unknown image format 'rgba8'"),
+        "{}",
+        diagnostics.raw
+    );
+}
+
+#[test]
+fn declarations_say_where_each_one_is_written() {
+    let mut compiler = Compiler::new().unwrap();
+    let output = compiler
+        .compile(
+            &Request::new("aliases.slang", ALIASES)
+                .target(Target::Wgsl)
+                .declarations(true)
+                .interface("IKernel"),
+        )
+        .unwrap();
+    let json: Value = serde_json::from_str(output.declarations.as_deref().unwrap()).unwrap();
+    let module = json["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "aliases")
+        .expect("the compiled module");
+    let decls = module["declarations"].as_array().unwrap();
+    let named =
+        |list: &[Value], name: &str| list.iter().find(|d| d["name"] == name).cloned().unwrap();
+
+    let blur = named(decls, "Blur");
+    assert_eq!(
+        (&blur["kind"], &blur["file"], &blur["line"], &blur["column"]),
+        (
+            &"struct".into(),
+            &"aliases.slang".into(),
+            &13.into(),
+            &12.into()
+        )
+    );
+    assert_eq!(
+        blur["userAttribs"],
+        serde_json::json!([{"name": "Workgroup", "arguments": [4, 4, 1]}])
+    );
+    assert_eq!(blur["conforms"], serde_json::json!(["IKernel"]));
+    let radius = named(blur["children"].as_array().unwrap(), "radius");
+    assert_eq!(
+        (&radius["kind"], &radius["type"]),
+        (&"variable".into(), &"float".into())
+    );
+
+    let other = named(
+        named(decls, "inner")["children"].as_array().unwrap(),
+        "Other",
+    );
+    assert_eq!(other["conforms"], serde_json::json!(["IKernel"]));
+    let shadow = named(
+        named(decls, "Lights")["children"].as_array().unwrap(),
+        "shadow",
+    );
+    assert_eq!(shadow["type"], "SamplerComparisonState");
+    assert_eq!(
+        shadow["userAttribs"],
+        serde_json::json!([{"name": "Count", "arguments": [4294967295u32]}])
+    );
+    let bias = named(
+        named(decls, "Lights")["children"].as_array().unwrap(),
+        "bias",
+    );
+    assert_eq!(
+        bias["userAttribs"][0]["arguments"][0]
+            .as_f64()
+            .map(|s| s as f32),
+        Some(1e-8)
+    );
+    let kernel = named(decls, "kernel");
+    assert_eq!(
+        (&kernel["kind"], &kernel["line"]),
+        (&"func".into(), &24.into())
+    );
+    assert!(
+        kernel.get("userAttribs").is_none(),
+        "[Stage] and [Workgroup] are built-in attributes"
+    );
+    let id = named(kernel["children"].as_array().unwrap(), "id");
+    assert_eq!(
+        (&id["kind"], &id["line"], &id["type"]),
+        (&"variable".into(), &24.into(), &"vector<uint,3>".into())
+    );
+
+    let without = compiler
+        .compile(&Request::new("aliases.slang", ALIASES).target(Target::Wgsl))
+        .unwrap();
+    assert!(without.declarations.is_none());
+}
+
+#[test]
+fn a_compile_that_fails_after_its_modules_load_keeps_their_declarations() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = "struct S { Texture2D<float> t; SamplerComparisonState c; };\nConstantBuffer<S> s;\n[shader(\"fragment\")]\nfloat4 main(float4 p : SV_Position) : SV_Target { return s.t.SampleCmp(s.c, p.xy, 0.5); }\n";
+    let loaded = compiler.compile(
+        &Request::new("late.slang", source)
+            .target(Target::Wgsl)
+            .declarations(true),
+    );
+    let Err(Error::Compile { declarations, .. }) = loaded else {
+        panic!("WGSL compares only against a depth texture");
+    };
+    assert!(declarations.unwrap().contains("\"name\":\"S\""));
+
+    let broken = compiler.compile(
+        &Request::new("broken.slang", "struct S { nope v; };")
+            .target(Target::Wgsl)
+            .declarations(true),
+    );
+    let Err(Error::Compile { declarations, .. }) = broken else {
+        panic!("`nope` is not a type");
+    };
+    assert!(declarations.is_none(), "the module did not load");
+}
+
+#[test]
+fn a_storage_texture_wgsl_only_reads_or_writes_is_refused_at_its_variable() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = "struct T { float4 v; };\n[format(\"rgba16f\")] RWTexture2D<float4> image;\n[shader(\"compute\")] [numthreads(1, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { image[id.xy] = image[id.xy] * 2; }\n";
+    let refused = compiler.compile(&Request::new("rw.slang", source).target(Target::Wgsl));
+    let Err(Error::Compile { diagnostics, .. }) = refused else {
+        panic!("WGSL does not read and write rgba16float");
+    };
+    let error = diagnostics
+        .items
+        .iter()
+        .find(|d| d.code == Some(56106))
+        .unwrap_or_else(|| panic!("{}", diagnostics.raw));
+    assert_eq!(
+        (error.file.as_deref(), error.line),
+        (Some("rw.slang"), Some(2))
+    );
+    assert!(error.message.contains("rgba16float"), "{error:?}");
+}
+
+#[test]
+fn reflection_says_a_texture_is_a_depth_texture() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = "DepthTexture2D depth;\nTexture2D<float> plain;\n[shader(\"fragment\")]\nfloat4 main() : SV_Target { return depth.Load(int3(0)) + plain.Load(int3(0)); }\n";
+    let output = compiler
+        .compile(&Request::new("depth.slang", source).target(Target::Wgsl))
+        .unwrap();
+    let parameters = reflection(&output, Target::Wgsl)["parameters"].clone();
+    let shadow = |name: &str| {
+        parameters
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap()["type"]
+            .get("shadow")
+            .cloned()
+    };
+    assert_eq!(shadow("depth"), Some(Value::Bool(true)));
+    assert_eq!(shadow("plain"), None);
 }

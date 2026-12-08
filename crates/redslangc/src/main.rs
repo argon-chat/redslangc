@@ -41,7 +41,8 @@ struct Cli {
     /// The keys are `source` (required) and the long names of the options below: `source-name`,
     /// `module`, `import` and `file` (objects from NAME or PATH to the contents), `target`,
     /// `include`, `define` and `entry` (arrays), `matrix-layout`, `optimization`, `debug`,
-    /// `no-line-directives`, `warnings-as-errors`, `wgsl-reflection` and `codegen` (the --codegen
+    /// `no-line-directives`, `warnings-as-errors`, `wgsl-reflection`, `declarations`, `interface`
+    /// (an array) and `codegen` (the --codegen
     /// object; `source` may then be left out if it has `wgsl`). -o, --out-dir, --reflection and
     /// --no-reflection stay on the command line. For example:
     ///
@@ -53,7 +54,7 @@ struct Cli {
         conflicts_with_all = [
             "input", "targets", "include", "imports", "files", "module", "source_name", "defines",
             "entries", "matrix_layout", "optimization", "debug", "no_line_directives",
-            "warnings_as_errors", "codegen", "wgsl_reflection",
+            "warnings_as_errors", "codegen", "wgsl_reflection", "declarations", "interfaces",
         ]
     )]
     request: Option<PathBuf>,
@@ -104,6 +105,21 @@ struct Cli {
     /// memory, and the textures sampled with each sampler.
     #[arg(long, conflicts_with_all = ["output", "out_dir"])]
     wgsl_reflection: bool,
+
+    /// Add what the loaded modules declare to the JSON output, as `declarations`: each
+    /// declaration's kind, name, file, line and column, user-defined attributes and, for a
+    /// variable, its type. A compile that fails after its modules load still has them.
+    #[arg(long, conflicts_with_all = ["output", "out_dir"])]
+    declarations: bool,
+
+    /// With --declarations, list under a struct's `conforms` whether it implements INTERFACE,
+    /// repeatable.
+    #[arg(
+        long = "interface",
+        value_name = "INTERFACE",
+        requires = "declarations"
+    )]
+    interfaces: Vec<String>,
 
     /// Directory searched for `import` and `#include`, repeatable.
     #[arg(short = 'I', long = "include", value_name = "DIR")]
@@ -233,6 +249,10 @@ struct JsonRequest {
     warnings_as_errors: bool,
     #[serde(default)]
     wgsl_reflection: bool,
+    #[serde(default)]
+    declarations: bool,
+    #[serde(default)]
+    interface: Vec<String>,
 }
 
 fn parsed<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -313,6 +333,16 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
     let generate = |wgsl: &str, parse, request| {
         codegen::run(wgsl, parse, request).map_err(|e| Failure::usage(format!("codegen: {e}")))
     };
+    // A request sets these past clap, which checks the same rules for the flags.
+    if (cli.wgsl_reflection || cli.declarations) && (cli.output.is_some() || cli.out_dir.is_some())
+    {
+        return Err(Failure::usage(
+            "wgsl-reflection and declarations are JSON output; leave out -o and --out-dir",
+        ));
+    }
+    if !cli.interfaces.is_empty() && !cli.declarations {
+        return Err(Failure::usage("interface needs declarations"));
+    }
     if let Some((wgsl, parse, request)) = &codegen {
         if cli.output.is_some() || cli.out_dir.is_some() {
             return Err(Failure::usage(
@@ -370,7 +400,11 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
         })
         .line_directives(!cli.no_line_directives)
         .warnings_as_errors(cli.warnings_as_errors)
-        .reflection(cli.reflection.is_some() || !cli.no_reflection);
+        .reflection(cli.reflection.is_some() || !cli.no_reflection)
+        .declarations(cli.declarations);
+    for interface in &cli.interfaces {
+        request = request.interface(interface);
+    }
     if let Some(module) = sources.module {
         request = request.module_name(module);
     }
@@ -401,9 +435,13 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
     if json_mode {
         let (mut value, mut code) = match &result {
             Ok(output) => (json_success(&cli, output), 0),
-            Err(Error::Compile(diagnostics)) => {
-                (json_failure(&cli, diagnostics), EXIT_COMPILE_ERROR)
-            }
+            Err(Error::Compile {
+                diagnostics,
+                declarations,
+            }) => (
+                json_failure(&cli, diagnostics, declarations.as_deref()),
+                EXIT_COMPILE_ERROR,
+            ),
             Err(other) => return Err(other.to_string().into()),
         };
         if let Some((wgsl, parse, request)) = &codegen {
@@ -432,7 +470,7 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
 
     let output = match result {
         Ok(output) => output,
-        Err(Error::Compile(diagnostics)) => {
+        Err(Error::Compile { diagnostics, .. }) => {
             eprint!("{}", diagnostics.raw);
             return Ok(EXIT_COMPILE_ERROR);
         }
@@ -545,6 +583,8 @@ fn read_request(cli: &mut Cli, path: &Path) -> Result<(Sources, Option<CodegenRe
     cli.no_line_directives = r.no_line_directives;
     cli.warnings_as_errors = r.warnings_as_errors;
     cli.wgsl_reflection = r.wgsl_reflection;
+    cli.declarations = r.declarations;
+    cli.interfaces = r.interface;
     let module = r.module.unwrap_or_else(|| "shader".into());
     let sources = Sources {
         source_name: r.source_name.unwrap_or_else(|| format!("{module}.slang")),
@@ -613,10 +653,20 @@ fn json_success(cli: &Cli, output: &Output) -> Value {
             wgsl.map_or(Value::Null, codegen::wgsl_reflection),
         );
     }
+    insert_declarations(cli, &mut map, output.declarations.as_deref());
     Value::Object(map)
 }
 
-fn json_failure(cli: &Cli, diagnostics: &Diagnostics) -> Value {
+fn insert_declarations(cli: &Cli, map: &mut Map<String, Value>, declarations: Option<&str>) {
+    if cli.declarations {
+        let declarations = declarations
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or(Value::Null);
+        map.insert("declarations".into(), declarations);
+    }
+}
+
+fn json_failure(cli: &Cli, diagnostics: &Diagnostics, declarations: Option<&str>) -> Value {
     let mut map = Map::new();
     map.insert("ok".into(), Value::Bool(false));
     for spec in &cli.targets {
@@ -625,6 +675,7 @@ fn json_failure(cli: &Cli, diagnostics: &Diagnostics) -> Value {
     map.insert("reflection".into(), Value::Null);
     map.insert("diagnostics".into(), Value::String(diagnostics.raw.clone()));
     map.insert("messages".into(), messages(diagnostics));
+    insert_declarations(cli, &mut map, declarations);
     Value::Object(map)
 }
 

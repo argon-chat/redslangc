@@ -1,8 +1,9 @@
 # Builds Slang as static libraries for every supported target and publishes them as the
-# `slang-<tag>` release that crates/redslang/build.rs downloads, with patches/slang applied (a
-# changed patch means deleting the release's archives by hand and rebuilding). Run it by hand
-# for a new tag, then copy SHA256SUMS into the PREBUILT table in build.rs. To add a platform to
-# an existing release, list its key in `only`; archives already published are never replaced.
+# `slang-<tag>-<patch hash>` release that crates/redslang/build.rs downloads, with patches/slang
+# applied. The hash is the one VERSION carries, so a changed patch set gets a release of its own
+# and the archives older redslang versions pin stay where they are. Run it by hand for a new tag
+# or patch set, then copy the release name and SHA256SUMS into build.rs. To add a platform to an
+# existing release, list its key in `only`; archives already published are never replaced.
 name: slang prebuilt
 
 on:
@@ -103,6 +104,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -112,8 +117,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SLANG_TAG: ${{ inputs.tag }}
-          TAG: slang-${{ inputs.tag }}
         run: |
+          # The patch set's hash as scripts/build-slang.sh writes it into VERSION.
+          TAG="slang-$SLANG_TAG-$(cat src/patches/slang/*.patch | git hash-object --stdin | cut -c1-8)"
+          echo "::notice title=release::$TAG"
           cd dist
           sha256sum *.tar.gz > ../built.sums
           cat ../built.sums

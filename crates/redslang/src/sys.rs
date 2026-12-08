@@ -6,6 +6,7 @@ pub(crate) const RS_DIAGNOSTICS: u32 = 0;
 pub(crate) const RS_CODE: u32 = 1;
 pub(crate) const RS_REFLECTION: u32 = 2;
 pub(crate) const RS_MESSAGE: u32 = 3;
+pub(crate) const RS_DECLARATIONS: u32 = 4;
 
 pub(crate) const RS_OK: i32 = 0;
 pub(crate) const RS_COMPILE_FAILED: i32 = 1;
@@ -58,6 +59,9 @@ pub(crate) struct RsRequest {
     pub line_directives: u8,
     pub reflection: u8,
     pub warnings_as_errors: u8,
+    pub declarations: u8,
+    pub interfaces: *const *const c_char,
+    pub interface_count: usize,
     pub read: ReadFn,
     pub read_user: *mut c_void,
 }

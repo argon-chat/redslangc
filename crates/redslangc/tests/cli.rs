@@ -375,6 +375,24 @@ fn wgsl_reflection_reads_the_wgsl_target() {
 }
 
 #[test]
+fn json_only_request_keys_refuse_file_output() {
+    let dir = TempDir::new("json-only");
+    let out = dir.0.join("shader.wgsl");
+    for key in ["wgsl-reflection", "declarations"] {
+        let request = serde_json::json!({ "source": SHADER, "target": ["wgsl"], key: true });
+        let refused = run_with_stdin(
+            &["--request", "-", "-o", out.to_str().unwrap()],
+            &request.to_string(),
+        );
+        assert_eq!(refused.status.code(), Some(2), "{key}");
+    }
+    let request = serde_json::json!({ "source": SHADER, "target": ["wgsl"], "interface": ["I"] });
+    let refused = run_with_stdin(&["--request", "-"], &request.to_string());
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(!out.exists());
+}
+
+#[test]
 fn concurrent_processes_write_their_own_outputs() {
     let tmp = TempDir::new("parallel");
     let children: Vec<_> = (0..8)
@@ -559,6 +577,11 @@ fn codegen_takes_wgsl_without_a_source() {
     assert_eq!(main["workgroup-size"], serde_json::json!([4, 1, 1]));
     assert_eq!(main["spirv"].as_array().unwrap().len(), 1);
     assert!(main.get("dxil").is_none());
+
+    let mut interfaces = request.clone();
+    interfaces["interface"] = serde_json::json!(["I"]);
+    let (out, _) = codegen(&interfaces, &[]);
+    assert_eq!(out.status.code(), Some(2), "interface needs declarations");
 }
 
 #[test]

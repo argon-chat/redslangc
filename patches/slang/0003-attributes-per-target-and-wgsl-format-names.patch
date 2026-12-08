@@ -1,0 +1,546 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 3/3] Attributes: declarations per target, and WGSL texel format names
+
+A module can give a built-in attribute a name of its own with `attribute_syntax`, the way the
+core module declares `[vk_image_format]` for `[format]`. Two things kept such names from
+standing in for the attributes a module wants to wrap:
+
+One name had one declaration. Lookup took the first `attribute_syntax` it found, gave up when
+there were several, and only fell back to a `struct nameAttribute` when there was none, so a name
+could not be a built-in attribute on functions and a user-defined attribute on structs. Lookup
+now takes the declaration that applies to the attribute's target: the `attribute_syntax`
+declarations of the name first, then the `struct nameAttribute`, whose synthesized decl lookup
+also finds by the name but which does not compete with them. When none applies, the first one
+found is still reported as not valid there; when several apply, the name is ambiguous as before.
+The attribute decl synthesized for a `struct nameAttribute` was looked up by name alone, so an
+`attribute_syntax` of that name took the struct's targets as its own; only a decl synthesized from
+a struct is reused now.
+
+`[format]` takes Slang's format names (`rgba8`), and a name declared for it cannot take WGSL's
+(`rgba8unorm`): the table was chosen by the attribute's keyword. `WGSLFormatAttribute`, a
+`FormatAttribute`, reads its argument as a WGSL storage texel format, and `[wgsl_format]` is
+declared with it, so an `attribute_syntax` for `WGSLFormatAttribute` does too. The WGSL emitter
+writes texel formats from the same table.
+
+A read-write storage texture in a format WGSL only reads or writes was refused while its type was
+emitted, where no location is known, so the error named no file. It is refused where the variable
+is emitted, at the variable, and says which format.
+
+The reflection JSON leaves out a texture's shadow flag, so a `DepthTexture2D` reads as a
+`Texture2D<float>`; it writes `"shadow": true`.
+
+Applied by redslangc's scripts/build-slang.sh on top of Slang v2026.23.1, after patch 2.
+
+diff --git a/source/slang/ast/slang-ast-modifier.h b/source/slang/ast/slang-ast-modifier.h
+index c1ff81a..facdd9a 100644
+--- a/source/slang/ast/slang-ast-modifier.h
++++ b/source/slang/ast/slang-ast-modifier.h
+@@ -1653,6 +1653,14 @@ class FormatAttribute : public Attribute
+     FIDDLE() ImageFormat format;
+ };
+ 
++// A `FormatAttribute` whose argument is a WGSL texel format name (`rgba8unorm`), as
++// `[wgsl_format]` and any attribute declared with this syntax class take it.
++FIDDLE()
++class WGSLFormatAttribute : public FormatAttribute
++{
++    FIDDLE(...)
++};
++
+ FIDDLE()
+ class AllowAttribute : public Attribute
+ {
+diff --git a/source/slang/ast/slang-ast-support-types.h b/source/slang/ast/slang-ast-support-types.h
+index 76af0cf..c17a938 100644
+--- a/source/slang/ast/slang-ast-support-types.h
++++ b/source/slang/ast/slang-ast-support-types.h
+@@ -220,8 +220,14 @@ FIDDLE() namespace Slang
+     bool findImageFormatByName(const UnownedStringSlice& name, ImageFormat* outFormat);
+     bool findVkImageFormatByName(const UnownedStringSlice& name, ImageFormat* outFormat);
+ 
++    /// Find the format a WGSL storage texel format name (`rgba8unorm`) stands for.
++    bool findWGSLImageFormatByName(const UnownedStringSlice& name, ImageFormat* outFormat);
++
+     char const* getGLSLNameForImageFormat(ImageFormat format);
+ 
++    /// The WGSL storage texel format name of `format`, or null when WGSL has no such format.
++    char const* getWGSLNameForImageFormat(ImageFormat format);
++
+     /// Identifies declarations with compiler-defined meaning independently of their source names.
+     enum class KnownBuiltinDeclName : uint32_t
+     {
+diff --git a/source/slang/ast/slang-syntax.cpp b/source/slang/ast/slang-syntax.cpp
+index 5641fe7..bd5ed44 100644
+--- a/source/slang/ast/slang-syntax.cpp
++++ b/source/slang/ast/slang-syntax.cpp
+@@ -1315,6 +1315,56 @@ bool findImageFormatByName(const UnownedStringSlice& name, ImageFormat* outForma
+     return false;
+ }
+ 
++// The storage texel formats of WGSL (https://www.w3.org/TR/WGSL/#storage-texel-formats) and the
++// image formats they are. Both `[wgsl_format]` and the WGSL emitter read this table.
++struct WGSLImageFormatInfo
++{
++    UnownedStringSlice name;
++    ImageFormat format;
++};
++static const WGSLImageFormatInfo kWGSLImageFormatInfos[] = {
++    {toSlice("rgba8unorm"), ImageFormat::rgba8},
++    {toSlice("rgba8snorm"), ImageFormat::rgba8_snorm},
++    {toSlice("rgba8uint"), ImageFormat::rgba8ui},
++    {toSlice("rgba8sint"), ImageFormat::rgba8i},
++    {toSlice("rgba16uint"), ImageFormat::rgba16ui},
++    {toSlice("rgba16sint"), ImageFormat::rgba16i},
++    {toSlice("rgba16float"), ImageFormat::rgba16f},
++    {toSlice("r32uint"), ImageFormat::r32ui},
++    {toSlice("r32sint"), ImageFormat::r32i},
++    {toSlice("r32float"), ImageFormat::r32f},
++    {toSlice("rg32uint"), ImageFormat::rg32ui},
++    {toSlice("rg32sint"), ImageFormat::rg32i},
++    {toSlice("rg32float"), ImageFormat::rg32f},
++    {toSlice("rgba32uint"), ImageFormat::rgba32ui},
++    {toSlice("rgba32sint"), ImageFormat::rgba32i},
++    {toSlice("rgba32float"), ImageFormat::rgba32f},
++    {toSlice("bgra8unorm"), ImageFormat::bgra8},
++};
++
++bool findWGSLImageFormatByName(const UnownedStringSlice& name, ImageFormat* outFormat)
++{
++    for (const auto& info : kWGSLImageFormatInfos)
++    {
++        if (info.name == name)
++        {
++            *outFormat = info.format;
++            return true;
++        }
++    }
++    return false;
++}
++
++char const* getWGSLNameForImageFormat(ImageFormat format)
++{
++    for (const auto& info : kWGSLImageFormatInfos)
++    {
++        if (info.format == format)
++            return info.name.begin();
++    }
++    return nullptr;
++}
++
+ // https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/SPIR-V.rst#id71
+ // clang-format off
+ #define SLANG_VK_TO_IMAGE_FORMAT(x) \
+diff --git a/source/slang/core.meta.slang b/source/slang/core.meta.slang
+index e108ce0..92696d3 100644
+--- a/source/slang/core.meta.slang
++++ b/source/slang/core.meta.slang
+@@ -4934,6 +4934,14 @@ attribute_syntax [format(format : String)] : FormatAttribute;
+ __attributeTarget(VarDeclBase)
+ attribute_syntax [vk_image_format(format : String)] : FormatAttribute;
+ 
++/// Specify the storage format of a read-write texture by its WGSL texel format name, such as
++/// `rgba8unorm` or `rgba16float`. Can only be used on a texture typed struct field or global parameter.
++/// This is an alias of the `[format]` attribute, and a module can give it a name of its own with
++/// `attribute_syntax [name(format : String)] : WGSLFormatAttribute;`.
++/// @param format The WGSL storage texel format of the texture.
++__attributeTarget(VarDeclBase)
++attribute_syntax [wgsl_format(format : String)] : WGSLFormatAttribute;
++
+ __attributeTarget(Decl)
+ attribute_syntax [allow(diagnostic: String)] : AllowAttribute;
+ 
+diff --git a/source/slang/emission/slang-emit-wgsl.cpp b/source/slang/emission/slang-emit-wgsl.cpp
+index fc8dd78..685ab7e 100644
+--- a/source/slang/emission/slang-emit-wgsl.cpp
++++ b/source/slang/emission/slang-emit-wgsl.cpp
+@@ -480,53 +480,17 @@ const char* WGSLSourceEmitter::getWgslImageFormat(IRTextureTypeBase* type)
+         }
+     }
+ 
+-    switch (imageFormat)
+-    {
+-    case ImageFormat::rgba8:
+-        return "rgba8unorm";
+-    case ImageFormat::rgba8_snorm:
+-        return "rgba8snorm";
+-    case ImageFormat::rgba8ui:
+-        return "rgba8uint";
+-    case ImageFormat::rgba8i:
+-        return "rgba8sint";
+-    case ImageFormat::rgba16ui:
+-        return "rgba16uint";
+-    case ImageFormat::rgba16i:
+-        return "rgba16sint";
+-    case ImageFormat::rgba16f:
+-        return "rgba16float";
+-    case ImageFormat::r32ui:
+-        return "r32uint";
+-    case ImageFormat::r32i:
+-        return "r32sint";
+-    case ImageFormat::r32f:
+-        return "r32float";
+-    case ImageFormat::rg32ui:
+-        return "rg32uint";
+-    case ImageFormat::rg32i:
+-        return "rg32sint";
+-    case ImageFormat::rg32f:
+-        return "rg32float";
+-    case ImageFormat::rgba32ui:
+-        return "rgba32uint";
+-    case ImageFormat::rgba32i:
+-        return "rgba32sint";
+-    case ImageFormat::rgba32f:
+-        return "rgba32float";
+-    case ImageFormat::bgra8:
+-        return "bgra8unorm";
+-    case ImageFormat::unknown:
+-        // Unlike SPIR-V, WGSL doesn't have a texel format for "unknown".
+-        return "rgba32float";
+-    default:
+-        const auto imageFormatInfo = getImageFormatInfo(imageFormat);
+-        getSink()->diagnose(Diagnostics::ImageFormatUnsupportedByBackend{
+-            .format = imageFormatInfo.name,
+-            .backend = "WGSL",
+-            .replacement = "rgba32float"});
++    // Unlike SPIR-V, WGSL doesn't have a texel format for "unknown".
++    if (imageFormat == ImageFormat::unknown)
+         return "rgba32float";
+-    }
++    if (auto name = getWGSLNameForImageFormat(imageFormat))
++        return name;
++    const auto imageFormatInfo = getImageFormatInfo(imageFormat);
++    getSink()->diagnose(Diagnostics::ImageFormatUnsupportedByBackend{
++        .format = imageFormatInfo.name,
++        .backend = "WGSL",
++        .replacement = "rgba32float"});
++    return "rgba32float";
+ }
+ 
+ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+@@ -735,19 +699,8 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+                 switch (texType->getAccess())
+                 {
+                 case SLANG_RESOURCE_ACCESS_READ_WRITE:
+-                    {
+-                        ImageFormat fmt = getImageFormat(texType);
+-                        const char* fmtStr = getWgslImageFormat(texType);
+-                        if (!wgslFormatSupportsReadWrite(fmt))
+-                        {
+-                            getSink()->diagnose(
+-                                Diagnostics::StorageTextureAccessModeNotSupportedInWgsl{
+-                                    .format = fmtStr,
+-                                    .accessMode = "read_write"});
+-                        }
+-                        m_writer->emit(fmtStr);
+-                        m_writer->emit(", read_write");
+-                    }
++                    m_writer->emit(getWgslImageFormat(texType));
++                    m_writer->emit(", read_write");
+                     break;
+                 case SLANG_RESOURCE_ACCESS_WRITE:
+                     m_writer->emit(getWgslImageFormat(texType));
+@@ -890,6 +843,21 @@ static bool isStaticConst(IRInst* inst)
+     return false;
+ }
+ 
++void WGSLSourceEmitter::diagnoseStorageTextureAccess(IRType* type, IRInst* varDecl)
++{
++    IRType* elementType = type;
++    while (auto arrayType = as<IRArrayTypeBase>(elementType))
++        elementType = arrayType->getElementType();
++    auto texType = as<IRTextureType>(elementType);
++    if (!texType || texType->getAccess() != SLANG_RESOURCE_ACCESS_READ_WRITE ||
++        wgslFormatSupportsReadWrite(getImageFormat(texType)))
++        return;
++    getSink()->diagnose(Diagnostics::StorageTextureAccessModeNotSupportedInWgsl{
++        .format = getWgslImageFormat(texType),
++        .accessMode = "read_write",
++        .location = varDecl->sourceLoc});
++}
++
+ void WGSLSourceEmitter::emitVarKeywordImpl(IRType* type, IRInst* varDecl)
+ {
+     switch (varDecl->getOp())
+@@ -898,6 +866,9 @@ void WGSLSourceEmitter::emitVarKeywordImpl(IRType* type, IRInst* varDecl)
+     case kIROp_GlobalVar:
+     case kIROp_Var:
+         {
++            // We diagnose a storage texture's access here rather than where its type is emitted,
++            // because only the variable carries a source location.
++            diagnoseStorageTextureAccess(type, varDecl);
+             auto layout = getVarLayout(varDecl);
+             if (layout && layout->findOffsetAttr(LayoutResourceKind::SpecializationConstant))
+             {
+diff --git a/source/slang/emission/slang-emit-wgsl.h b/source/slang/emission/slang-emit-wgsl.h
+index 408d2d5..cfecb72 100644
+--- a/source/slang/emission/slang-emit-wgsl.h
++++ b/source/slang/emission/slang-emit-wgsl.h
+@@ -92,6 +92,10 @@ private:
+ 
+     const char* getWgslImageFormat(IRTextureTypeBase* type);
+ 
++    /// Diagnose `varDecl`, a variable of `type`, when it is a read-write storage texture (or an
++    /// array of them) in a texel format that WGSL does not allow read-write access for.
++    void diagnoseStorageTextureAccess(IRType* type, IRInst* varDecl);
++
+     void _requireExtension(const UnownedStringSlice& name);
+ 
+     void emitBindingArrayPrefix();
+diff --git a/source/slang/semantic-checking/slang-check-impl.h b/source/slang/semantic-checking/slang-check-impl.h
+index fc000ac..4749d03 100644
+--- a/source/slang/semantic-checking/slang-check-impl.h
++++ b/source/slang/semantic-checking/slang-check-impl.h
+@@ -2553,7 +2553,10 @@ public:
+ 
+     DeclRef<VarDeclBase> tryGetIntOrEnumSpecializationConstant(Expr* expr);
+ 
+-    AttributeDecl* lookUpAttributeDecl(Name* attributeName, Scope* scope);
++    AttributeDecl* lookUpAttributeDecl(
++        Name* attributeName,
++        Scope* scope,
++        ModifiableSyntaxNode* attrTarget);
+ 
+     bool hasFloatArgs(Attribute* attr, int numArgs);
+     bool hasIntArgs(Attribute* attr, int numArgs);
+diff --git a/source/slang/semantic-checking/slang-check-modifier.cpp b/source/slang/semantic-checking/slang-check-modifier.cpp
+index a066c77..9ffe0b2 100644
+--- a/source/slang/semantic-checking/slang-check-modifier.cpp
++++ b/source/slang/semantic-checking/slang-check-modifier.cpp
+@@ -161,13 +161,42 @@ static bool _isDeclAllowedAsAttribute(DeclRef<Decl> declRef)
+     return true;
+ }
+ 
+-AttributeDecl* SemanticsVisitor::lookUpAttributeDecl(Name* attributeName, Scope* scope)
++// Return whether the attribute that `attrDecl` declares may be written on `attrTarget`: one of the
++// syntax classes its `__attributeTarget` modifiers name is a base of the target's class.
++static bool _isAttributeApplicableTo(AttributeDecl* attrDecl, ModifiableSyntaxNode* attrTarget)
++{
++    for (auto attrTargetMod : attrDecl->getModifiersOfType<AttributeTargetModifier>())
++    {
++        if (attrTarget->getClass().isSubClassOf(attrTargetMod->syntaxClass))
++            return true;
++    }
++    return false;
++}
++
++// Look up the declaration of the attribute `[attributeName(...)]` written on `attrTarget`.
++//
++// A name can have several declarations, each applicable to its own targets. Consider a module
++// that gives the built-in `[numthreads]` a name of its own on functions, while the same name on a
++// struct is a user-defined attribute that reflection reports:
++//
++//     __attributeTarget(FuncDecl)
++//     attribute_syntax [Workgroup(x: int, y: int = 1, z: int = 1)] : NumThreadsAttribute;
++//
++//     [__AttributeUsage(_AttributeTargets.Struct)]
++//     struct WorkgroupAttribute { int x; int y; int z; };
++//
++// We take the declaration that applies to `attrTarget`, from the `attribute_syntax` declarations
++// of the name first and then from a `struct` named `nameAttribute`. When none applies, we return
++// the first one found, so that the caller reports the attribute as not valid on that target; when
++// several apply, the attribute is ambiguous and we return null.
++AttributeDecl* SemanticsVisitor::lookUpAttributeDecl(
++    Name* attributeName,
++    Scope* scope,
++    ModifiableSyntaxNode* attrTarget)
+ {
+     if (!attributeName)
+         return nullptr;
+-    // We start by looking for an existing attribute matching
+-    // the name `attributeName`.
+-    //
++    List<AttributeDecl*> named;
+     {
+         // Look up the name and see what attributes we find.
+         //
+@@ -194,59 +223,53 @@ AttributeDecl* SemanticsVisitor::lookUpAttributeDecl(Name* attributeName, Scope*
+             }
+         }
+ 
+-        // If the result was overloaded, then that means there
+-        // are multiple attributes matching the name, and we
+-        // aren't going to be able to narrow it down.
+-        //
+-        if (lookupResult.isOverloaded())
+-            return nullptr;
+-
+-        // If there is a single valid result, and it names
+-        // an existing attribute declaration, then we can
+-        // use it as the result.
+-        //
+         if (lookupResult.isValid())
+         {
+-            auto decl = lookupResult.item.declRef.getDecl();
+-            if (auto attributeDecl = as<AttributeDecl>(decl))
++            for (auto& item : lookupResult)
+             {
+-                return attributeDecl;
++                if (auto attributeDecl = as<AttributeDecl>(item.declRef.getDecl()))
++                    named.add(attributeDecl);
+             }
+         }
+     }
+ 
+-    // If there wasn't already an attribute matching the
+-    // given name, then we will look for a `struct` type
+-    // matching the name scheme for user-defined attributes.
+-    //
+-    // If the attribute was `[Something(...)]` then we will
+-    // look for a `struct` named `SomethingAttribute`.
+-    //
++    // An `attribute_syntax` declaration of the name takes precedence over a `struct
++    // nameAttribute`, so the attribute declaration synthesized for such a struct, which lookup
++    // finds beside it, is left to the fallback below.
++    auto userDefinedClass =
++        m_astBuilder->findSyntaxClass(UnownedStringSlice::fromLiteral("UserDefinedAttribute"));
++    AttributeDecl* applicable = nullptr;
++    for (auto attributeDecl : named)
++    {
++        if (attributeDecl->syntaxClass == userDefinedClass ||
++            !_isAttributeApplicableTo(attributeDecl, attrTarget))
++            continue;
++        if (applicable)
++            return nullptr;
++        applicable = attributeDecl;
++    }
++    if (applicable)
++        return applicable;
++
++    // If the attribute was `[Something(...)]`, a `struct` named `SomethingAttribute` with an
++    // `[__AttributeUsage(...)]` declares it as a user-defined attribute.
+     auto attributeDeclNameObj =
+         m_astBuilder->getGlobalSession()->getNameObj(attributeName->text + "Attribute");
+     LookupResult lookupResult =
+         lookUp(m_astBuilder, this, attributeDeclNameObj, scope, LookupMask::type);
+-    //
+-    // If we didn't find a matching type name, then we give up.
+-    //
+-    if (!lookupResult.isValid() || lookupResult.isOverloaded())
+-        return nullptr;
+-
+-
+-    // We only allow a `struct` type to be used as an attribute
+-    // if the type itself has an `[AttributeUsage(...)]` attribute
+-    // attached to it.
+-    //
+-    auto structDecl = lookupResult.item.declRef.as<StructDecl>().getDecl();
+-    if (!structDecl)
+-        return nullptr;
+-
+-    ensureDecl(structDecl, DeclCheckState::ModifiersChecked);
+-    auto attrUsageAttr = structDecl->findModifier<AttributeUsageAttribute>();
+-    if (!attrUsageAttr)
+-        return nullptr;
+-
+-    return attrUsageAttr->attributeDecl;
++    AttributeDecl* userDefined = nullptr;
++    if (lookupResult.isValid() && !lookupResult.isOverloaded())
++    {
++        if (auto structDecl = lookupResult.item.declRef.as<StructDecl>().getDecl())
++        {
++            ensureDecl(structDecl, DeclCheckState::ModifiersChecked);
++            if (auto attrUsageAttr = structDecl->findModifier<AttributeUsageAttribute>())
++                userDefined = attrUsageAttr->attributeDecl;
++        }
++    }
++    if (userDefined && (named.getCount() == 0 || _isAttributeApplicableTo(userDefined, attrTarget)))
++        return userDefined;
++    return named.getCount() ? named[0] : nullptr;
+ }
+ 
+ bool SemanticsVisitor::hasFloatArgs(Attribute* attr, int numArgs)
+@@ -336,7 +359,10 @@ AttributeDecl* SemanticsVisitor::findOrSynthesizeAttributeDeclFromUserDefinedAtt
+         attributeName = attributeName.subString(0, attributeName.getLength() - 9);
+     }
+     // Try to do a lookup to see if we already synthesized
+-    // an attribute decl for this struct.
++    // an attribute decl for this struct. An `attribute_syntax` of the same name declares another
++    // attribute, for its own targets, so only a decl synthesized from a struct is this one.
++    auto userDefinedClass =
++        m_astBuilder->findSyntaxClass(UnownedStringSlice::fromLiteral("UserDefinedAttribute"));
+     if (auto parent = structDecl->parentDecl)
+     {
+         if (auto existingDecl = parent->findLastDirectMemberDeclOfName(getName(attributeName)))
+@@ -344,7 +370,8 @@ AttributeDecl* SemanticsVisitor::findOrSynthesizeAttributeDeclFromUserDefinedAtt
+             for (auto declOfAttrName = existingDecl; declOfAttrName;
+                  declOfAttrName = declOfAttrName->_prevInContainerWithSameName)
+             {
+-                if (auto existingAttrDecl = as<AttributeDecl>(declOfAttrName))
++                auto existingAttrDecl = as<AttributeDecl>(declOfAttrName);
++                if (existingAttrDecl && existingAttrDecl->syntaxClass == userDefinedClass)
+                     return existingAttrDecl;
+             }
+         }
+@@ -1060,7 +1087,16 @@ Modifier* SemanticsVisitor::validateAttribute(
+ 
+         ImageFormat format = ImageFormat::unknown;
+ 
+-        if (attr->keywordName->text.getUnownedSlice() == toSlice("image"))
++        if (as<WGSLFormatAttribute>(attr))
++        {
++            if (!findWGSLImageFormatByName(formatName.getUnownedSlice(), &format))
++            {
++                getSink()->diagnose(Diagnostics::UnknownImageFormatName{
++                    .formatName = formatName,
++                    .location = attr->args[0]});
++            }
++        }
++        else if (attr->keywordName->text.getUnownedSlice() == toSlice("image"))
+         {
+             if (!findImageFormatByName(formatName.getUnownedSlice(), &format))
+             {
+@@ -1445,7 +1481,7 @@ AttributeBase* SemanticsVisitor::checkAttribute(
+     }
+ 
+     auto attrName = uncheckedAttr->getKeywordName();
+-    auto attrDecl = lookUpAttributeDecl(attrName, uncheckedAttr->scope);
++    auto attrDecl = lookUpAttributeDecl(attrName, uncheckedAttr->scope, effectiveAttrTarget);
+ 
+     if (!attrDecl)
+     {
+@@ -1540,15 +1576,7 @@ AttributeBase* SemanticsVisitor::checkAttribute(
+     // The attribute declaration will have one or more `AttributeTargetModifier`s
+     // that each specify a syntax class that the attribute can be applied to.
+     //
+-    bool validTarget = false;
+-    for (auto attrTargetMod : attrDecl->getModifiersOfType<AttributeTargetModifier>())
+-    {
+-        if (effectiveAttrTarget->getClass().isSubClassOf(attrTargetMod->syntaxClass))
+-        {
+-            validTarget = true;
+-            break;
+-        }
+-    }
++    bool validTarget = _isAttributeApplicableTo(attrDecl, effectiveAttrTarget);
+ 
+     // Some attributes impose constraints on where they can be placed that cannot be captured by the
+     // only checking the syntax class. Perform more checks here.
+diff --git a/source/slang/slang-diagnostics.lua b/source/slang/slang-diagnostics.lua
+index 1d67c18..8528866 100644
+--- a/source/slang/slang-diagnostics.lua
++++ b/source/slang/slang-diagnostics.lua
+@@ -6504,7 +6504,7 @@ err(
+     "storage-texture-access-mode-not-supported-in-wgsl",
+     56106,
+     "texture format '~format' does not support '~accessMode' access for storage textures in WGSL",
+-    span { loc = "location" }  -- No span message: source location is not available at emit time
++    span { loc = "location", message = "WGSL does not allow '~accessMode' access to a storage texture in format '~format'" }
+ )
+ 
+ warning(
+diff --git a/source/slang/slang-reflection-json.cpp b/source/slang/slang-reflection-json.cpp
+index ea939de..b630696 100644
+--- a/source/slang/slang-reflection-json.cpp
++++ b/source/slang/slang-reflection-json.cpp
+@@ -573,6 +573,11 @@ static void emitReflectionResourceTypeBaseInfoJSON(
+         writer.maybeComma();
+         writer << "\"combined\": true";
+     }
++    if (shape & SLANG_TEXTURE_SHADOW_FLAG)
++    {
++        writer.maybeComma();
++        writer << "\"shadow\": true";
++    }
+ 
+     if (access != SLANG_RESOURCE_ACCESS_READ)
+     {

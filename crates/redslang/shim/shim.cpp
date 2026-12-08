@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <string>
@@ -195,6 +197,17 @@ void json_string(std::string& out, const char* s, size_t len) {
 
 void json_string(std::string& out, const char* s) { json_string(out, s ? s : "", s ? std::strlen(s) : 0); }
 
+// Nine significant digits round-trip a float; the host's locale may write a decimal comma.
+void json_float(std::string& out, float f) {
+    if (!std::isfinite(f)) {
+        out += "null";
+        return;
+    }
+    char text[32];
+    int n = std::snprintf(text, sizeof text, "%.9g", static_cast<double>(f));
+    for (int i = 0; i < n; ++i) out += text[i] == ',' ? '.' : text[i];
+}
+
 // The declarations of the modules a compile loaded, as JSON: each declaration's kind, name, where
 // it is written, its user-defined attributes in the shape Slang's reflection JSON gives them, a
 // variable's type, and which of the requested interfaces a struct conforms to.
@@ -280,7 +293,7 @@ private:
                 if (SLANG_SUCCEEDED(a->getArgumentValueInt(j, &n))) {
                     out_ += std::to_string(n);
                 } else if (SLANG_SUCCEEDED(a->getArgumentValueFloat(j, &f))) {
-                    out_ += std::to_string(f);
+                    json_float(out_, f);
                 } else if (const char* s = a->getArgumentValueString(j, &len)) {
                     json_string(out_, s, len);
                 } else {

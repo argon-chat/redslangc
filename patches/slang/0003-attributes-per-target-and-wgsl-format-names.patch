@@ -9,7 +9,8 @@ One name had one declaration. Lookup took the first `attribute_syntax` it found,
 there were several, and only fell back to a `struct nameAttribute` when there was none, so a name
 could not be a built-in attribute on functions and a user-defined attribute on structs. Lookup
 now takes the declaration that applies to the attribute's target: the `attribute_syntax`
-declarations of the name first, then the `struct nameAttribute`. When none applies, the first one
+declarations of the name first, then the `struct nameAttribute`, whose synthesized decl lookup
+also finds by the name but which does not compete with them. When none applies, the first one
 found is still reported as not valid there; when several apply, the name is ambiguous as before.
 The attribute decl synthesized for a `struct nameAttribute` was looked up by name alone, so an
 `attribute_syntax` of that name took the struct's targets as its own; only a decl synthesized from
@@ -302,7 +303,7 @@ index fc000ac..4749d03 100644
      bool hasFloatArgs(Attribute* attr, int numArgs);
      bool hasIntArgs(Attribute* attr, int numArgs);
 diff --git a/source/slang/semantic-checking/slang-check-modifier.cpp b/source/slang/semantic-checking/slang-check-modifier.cpp
-index a066c77..a64e90f 100644
+index a066c77..9ffe0b2 100644
 --- a/source/slang/semantic-checking/slang-check-modifier.cpp
 +++ b/source/slang/semantic-checking/slang-check-modifier.cpp
 @@ -161,13 +161,42 @@ static bool _isDeclAllowedAsAttribute(DeclRef<Decl> declRef)
@@ -352,7 +353,7 @@ index a066c77..a64e90f 100644
      {
          // Look up the name and see what attributes we find.
          //
-@@ -194,59 +223,47 @@ AttributeDecl* SemanticsVisitor::lookUpAttributeDecl(Name* attributeName, Scope*
+@@ -194,59 +223,53 @@ AttributeDecl* SemanticsVisitor::lookUpAttributeDecl(Name* attributeName, Scope*
              }
          }
  
@@ -387,10 +388,16 @@ index a066c77..a64e90f 100644
 -    // If the attribute was `[Something(...)]` then we will
 -    // look for a `struct` named `SomethingAttribute`.
 -    //
++    // An `attribute_syntax` declaration of the name takes precedence over a `struct
++    // nameAttribute`, so the attribute declaration synthesized for such a struct, which lookup
++    // finds beside it, is left to the fallback below.
++    auto userDefinedClass =
++        m_astBuilder->findSyntaxClass(UnownedStringSlice::fromLiteral("UserDefinedAttribute"));
 +    AttributeDecl* applicable = nullptr;
 +    for (auto attributeDecl : named)
 +    {
-+        if (!_isAttributeApplicableTo(attributeDecl, attrTarget))
++        if (attributeDecl->syntaxClass == userDefinedClass ||
++            !_isAttributeApplicableTo(attributeDecl, attrTarget))
 +            continue;
 +        if (applicable)
 +            return nullptr;
@@ -442,7 +449,7 @@ index a066c77..a64e90f 100644
  }
  
  bool SemanticsVisitor::hasFloatArgs(Attribute* attr, int numArgs)
-@@ -336,7 +353,10 @@ AttributeDecl* SemanticsVisitor::findOrSynthesizeAttributeDeclFromUserDefinedAtt
+@@ -336,7 +359,10 @@ AttributeDecl* SemanticsVisitor::findOrSynthesizeAttributeDeclFromUserDefinedAtt
          attributeName = attributeName.subString(0, attributeName.getLength() - 9);
      }
      // Try to do a lookup to see if we already synthesized
@@ -454,7 +461,7 @@ index a066c77..a64e90f 100644
      if (auto parent = structDecl->parentDecl)
      {
          if (auto existingDecl = parent->findLastDirectMemberDeclOfName(getName(attributeName)))
-@@ -344,7 +364,8 @@ AttributeDecl* SemanticsVisitor::findOrSynthesizeAttributeDeclFromUserDefinedAtt
+@@ -344,7 +370,8 @@ AttributeDecl* SemanticsVisitor::findOrSynthesizeAttributeDeclFromUserDefinedAtt
              for (auto declOfAttrName = existingDecl; declOfAttrName;
                   declOfAttrName = declOfAttrName->_prevInContainerWithSameName)
              {
@@ -464,7 +471,7 @@ index a066c77..a64e90f 100644
                      return existingAttrDecl;
              }
          }
-@@ -1060,7 +1081,16 @@ Modifier* SemanticsVisitor::validateAttribute(
+@@ -1060,7 +1087,16 @@ Modifier* SemanticsVisitor::validateAttribute(
  
          ImageFormat format = ImageFormat::unknown;
  
@@ -482,7 +489,7 @@ index a066c77..a64e90f 100644
          {
              if (!findImageFormatByName(formatName.getUnownedSlice(), &format))
              {
-@@ -1445,7 +1475,7 @@ AttributeBase* SemanticsVisitor::checkAttribute(
+@@ -1445,7 +1481,7 @@ AttributeBase* SemanticsVisitor::checkAttribute(
      }
  
      auto attrName = uncheckedAttr->getKeywordName();
@@ -491,7 +498,7 @@ index a066c77..a64e90f 100644
  
      if (!attrDecl)
      {
-@@ -1540,15 +1570,7 @@ AttributeBase* SemanticsVisitor::checkAttribute(
+@@ -1540,15 +1576,7 @@ AttributeBase* SemanticsVisitor::checkAttribute(
      // The attribute declaration will have one or more `AttributeTargetModifier`s
      // that each specify a syntax class that the attribute can be applied to.
      //

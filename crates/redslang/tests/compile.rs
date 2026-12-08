@@ -426,13 +426,13 @@ const ALIASES: &str = r#"
     struct WorkgroupAttribute { int x; int y = 1; int z = 1; };
     __attributeTarget(VarDeclBase)
     attribute_syntax [Texels(format : String)] : WGSLFormatAttribute;
-
+    [__AttributeUsage(_AttributeTargets.Var)] struct ScaleAttribute { float s; };
     interface IKernel { void run(uint3 id); };
     [Workgroup(4, 4)]
     struct Blur : IKernel { float radius; void run(uint3 id) {} };
     namespace inner { struct Other : IKernel { void run(uint3 id) {} }; }
     typedef SamplerComparisonState Shadow;
-    struct Lights { Shadow shadow; float bias; };
+    struct Lights { Shadow shadow; [Scale(0.00000001)] float bias; };
 
     ConstantBuffer<Blur> blur;
     [Texels("rgba8unorm")] WTexture2D<float4> image;
@@ -446,6 +446,25 @@ const ALIASES: &str = r#"
         depth[id.xy] = blur.radius;
     }
 "#;
+
+#[test]
+fn an_alias_takes_precedence_over_a_struct_attribute_for_the_same_target() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = r#"
+        __attributeTarget(FuncDecl)
+        attribute_syntax [Size(x: int, y: int = 1, z: int = 1)] : NumThreadsAttribute;
+        [__AttributeUsage(_AttributeTargets.Function)]
+        struct SizeAttribute { int x; };
+        RWStructuredBuffer<uint> out;
+        [shader("compute")] [Size(4, 2)]
+        void main(uint3 id : SV_DispatchThreadID) { out[id.x] = 1; }
+    "#;
+    let output = compiler
+        .compile(&Request::new("size.slang", source).target(Target::Wgsl))
+        .unwrap();
+    let wgsl = output.get(Target::Wgsl).unwrap().text().unwrap();
+    assert!(wgsl.contains("@workgroup_size(4, 2, 1)"), "{wgsl}");
+}
 
 #[test]
 fn attributes_declared_per_target_and_wgsl_texel_formats() {
@@ -540,6 +559,16 @@ fn declarations_say_where_each_one_is_written() {
         "shadow",
     );
     assert_eq!(shadow["type"], "SamplerComparisonState");
+    let bias = named(
+        named(decls, "Lights")["children"].as_array().unwrap(),
+        "bias",
+    );
+    assert_eq!(
+        bias["userAttribs"][0]["arguments"][0]
+            .as_f64()
+            .map(|s| s as f32),
+        Some(1e-8)
+    );
     let kernel = named(decls, "kernel");
     assert_eq!(
         (&kernel["kind"], &kernel["line"]),

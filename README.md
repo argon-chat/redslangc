@@ -246,7 +246,7 @@ words what is wrong with what it declares; WGSL naga cannot parse gives `{"ok": 
 a build that reads a shader's own declarations without parsing Slang:
 
 ```
-{"modules": [{"name": "shader", "file": "shader.slang", "declarations": [
+"declarations": {"modules": [{"name": "shader", "file": "shader.slang", "declarations": [
   {"kind": "struct", "name": "Blur", "file": "shader.slang", "line": 13, "column": 12,
    "userAttribs": [{"name": "Workgroup", "arguments": [4, 4, 1]}], "conforms": ["IKernel"],
    "children": [{"kind": "variable", "name": "radius", "type": "float", ...}, ...]},

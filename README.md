@@ -155,6 +155,7 @@ kebab-case. Unknown keys are errors.
 | `subgroups` | `true` blanks `enable subgroups;` and grants `SUBGROUP` (add `SUBGROUP_BARRIER` to `capabilities` for barriers); without it the directive is a parse error, as in naga. SPIR-V is then 1.3, which every Vulkan device wgpu offers subgroups on accepts |
 | `vertex` | per vertex entry point: `fragments` and `fragment-inputs` (location sets) it is paired with, `depth-only` for a pipeline without a fragment stage, and `metal`, a list of `{"buffers": [GPUVertexBufferLayout or null], "points"}` |
 | `text` | also return the HLSL and MSL each blob was built from, for debugging |
+| `shader-model` | the DXIL shader model, `"6.0"` (the default) to `"6.9"`, as naga writes HLSL for it and DXC compiles it. `"5.1"` is DXBC, compiled with FXC (`d3dcompiler_47.dll`) the way wgpu-hal compiles it without a DXC: only on Windows, and listed under `unavailable` elsewhere. Its `dxil` facts give `fxc-flags` instead of `arguments` |
 
 DX12 needs one vertex blob per set of locations the fragment stage reads, and Metal one per
 vertex buffer layout and point topology, so a vertex entry point gets a blob for each variant

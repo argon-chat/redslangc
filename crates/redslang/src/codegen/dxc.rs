@@ -424,3 +424,116 @@ fn version_string(info: &Com<VersionInfo2Vtbl>) -> String {
     }
     version
 }
+
+/// `D3DCOMPILE_ENABLE_STRICTNESS`, the one flag wgpu-hal compiles with FXC outside debugging.
+pub const FXC_FLAGS: &[&str] = &["D3DCOMPILE_ENABLE_STRICTNESS"];
+
+#[cfg(windows)]
+type D3DCompile = unsafe extern "system" fn(
+    *const c_void,
+    usize,
+    *const c_char,
+    *const c_void,
+    *mut c_void,
+    *const c_char,
+    *const c_char,
+    u32,
+    u32,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> HResult;
+
+/// Windows' `d3dcompiler_47.dll`, which compiles shader model 5.1 to DXBC.
+pub struct Fxc {
+    #[cfg(windows)]
+    compile: D3DCompile,
+    #[cfg(windows)]
+    _library: libloading::Library,
+}
+
+impl std::fmt::Debug for Fxc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fxc").finish_non_exhaustive()
+    }
+}
+
+impl Fxc {
+    /// Loads `d3dcompiler_47.dll` from System32, the one wgpu-hal loads.
+    #[cfg(windows)]
+    pub fn load() -> Result<Fxc, String> {
+        use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+        // SAFETY: d3dcompiler's initialisers have no preconditions; it loads from System32 only.
+        let library: libloading::Library =
+            unsafe { Library::load_with_flags("d3dcompiler_47.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map_err(|e| format!("d3dcompiler_47.dll: {e}"))?
+                .into();
+        // SAFETY: `D3DCompile` has this signature in d3dcompiler_47.
+        let compile = *unsafe { library.get::<D3DCompile>(b"D3DCompile\0") }
+            .map_err(|e| format!("d3dcompiler_47.dll: {e}"))?;
+        Ok(Fxc {
+            compile,
+            _library: library,
+        })
+    }
+
+    /// FXC is Windows' own.
+    #[cfg(not(windows))]
+    pub fn load() -> Result<Fxc, String> {
+        Err("shader model 5.1 is compiled by FXC, which only Windows has".into())
+    }
+
+    /// Compiles HLSL `source` to DXBC with [`FXC_FLAGS`]; FXC's message on failure.
+    #[cfg(windows)]
+    pub fn compile(
+        &self,
+        source: &str,
+        entry_point: &str,
+        profile: &str,
+    ) -> Result<Vec<u8>, String> {
+        const D3DCOMPILE_ENABLE_STRICTNESS: u32 = 1 << 11;
+        let entry = std::ffi::CString::new(entry_point).map_err(|e| e.to_string())?;
+        let target = std::ffi::CString::new(profile).map_err(|e| e.to_string())?;
+        let (mut code, mut errors) = (ptr::null_mut(), ptr::null_mut());
+        // SAFETY: the source and the strings outlive the call; each non-null out pointer is an
+        // ID3DBlob reference handed over to us.
+        let hr = unsafe {
+            (self.compile)(
+                source.as_ptr().cast(),
+                source.len(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                entry.as_ptr(),
+                target.as_ptr(),
+                D3DCOMPILE_ENABLE_STRICTNESS,
+                0,
+                &mut code,
+                &mut errors,
+            )
+        };
+        // SAFETY: ID3DBlob has IDxcBlob's layout: IUnknown, GetBufferPointer, GetBufferSize.
+        let (code, errors) = unsafe {
+            (
+                Com::<BlobVtbl>::from_raw(code),
+                Com::<BlobVtbl>::from_raw(errors),
+            )
+        };
+        if hr < 0 {
+            let message = errors
+                .map(|blob| {
+                    String::from_utf8_lossy(&blob.bytes())
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_owned()
+                })
+                .unwrap_or_default();
+            return Err(format!("FXC failed ({:#x}): {message}", hr as u32));
+        }
+        Ok(code.ok_or("FXC returned no code")?.bytes())
+    }
+
+    #[cfg(not(windows))]
+    pub fn compile(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, String> {
+        unreachable!("Fxc::load fails off Windows")
+    }
+}

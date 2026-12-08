@@ -58,6 +58,15 @@ struct Gpu {
 }
 
 fn gpu(backends: wgpu::Backends, name: &str) -> Option<Gpu> {
+    gpu_at(backends, name, Some(wgpu::DxcShaderModel::V6_0))
+}
+
+/// A DX12 device whose wgpu-hal writes HLSL for `model`, with DXC; for 5.1 with FXC when `None`.
+fn gpu_at(
+    backends: wgpu::Backends,
+    name: &str,
+    model: Option<wgpu::DxcShaderModel>,
+) -> Option<Gpu> {
     static LOGGER: OnceLock<()> = OnceLock::new();
     LOGGER.get_or_init(|| {
         let _ = log::set_logger(&CAPTURE);
@@ -67,6 +76,10 @@ fn gpu(backends: wgpu::Backends, name: &str) -> Option<Gpu> {
     desc.backends = backends;
     desc.flags = wgpu::InstanceFlags::empty();
     if backends == wgpu::Backends::DX12 {
+        let Some(model) = model else {
+            desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+            return device(&wgpu::Instance::new(desc), backends, name);
+        };
         let Some(dxc) = cg::Dxc::search_paths().into_iter().find(|p| p.is_file()) else {
             return skip(name, "no dxcompiler for this target");
         };
@@ -76,9 +89,12 @@ fn gpu(backends: wgpu::Backends, name: &str) -> Option<Gpu> {
         // SAFETY: the device's own shader model limit still applies; this only caps it at the
         // model the blobs are built for, so wgpu-hal writes the same HLSL.
         desc.backend_options.dx12.force_shader_model =
-            unsafe { wgpu::ForceShaderModelToken::with_shader_model(wgpu::DxcShaderModel::V6_0) };
+            unsafe { wgpu::ForceShaderModelToken::with_shader_model(model) };
     }
-    let instance = wgpu::Instance::new(desc);
+    device(&wgpu::Instance::new(desc), backends, name)
+}
+
+fn device(instance: &wgpu::Instance, backends: wgpu::Backends, name: &str) -> Option<Gpu> {
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         return skip(name, &format!("no {backends:?} adapter"));
     };
@@ -1023,10 +1039,16 @@ fn inputs(shader: &Shader, fs: &str) -> Option<Vec<u32>> {
         .and_then(|e| e.input_locations)
 }
 
-fn request(case: &Case, shader: &Shader, backend: Backend) -> cg::Request {
+fn request(
+    case: &Case,
+    shader: &Shader,
+    backend: Backend,
+    shader_model: Option<cg::ShaderModel>,
+) -> cg::Request {
     let mut request = cg::Request {
         layout: cg_layout(case),
         backends: vec![backend],
+        shader_model,
         ..Default::default()
     };
     for pass in &case.passes {
@@ -1087,7 +1109,12 @@ fn blob_module(
 
 /// Builds every pass of every supported case from WGSL and from `backend`'s blobs and requires
 /// the same output; `check` runs after the WGSL pipelines exist and compares the translation.
-fn compare(gpu: &Gpu, backend: Backend, check: impl Fn(&Case, &Shader, &cg::PipelineLayout)) {
+fn compare(
+    gpu: &Gpu,
+    backend: Backend,
+    shader_model: Option<cg::ShaderModel>,
+    check: impl Fn(&Case, &Shader, &cg::PipelineLayout),
+) {
     for case in cases() {
         if !gpu.device.features().contains(case.features) {
             eprintln!(
@@ -1113,7 +1140,8 @@ fn compare(gpu: &Gpu, backend: Backend, check: impl Fn(&Case, &Shader, &cg::Pipe
         }
         check(&case, &shader, &layout);
 
-        let output = cg::generate(&shader, &request(&case, &shader, backend)).unwrap();
+        let output =
+            cg::generate(&shader, &request(&case, &shader, backend, shader_model)).unwrap();
         assert!(
             output.unavailable.is_empty(),
             "`{}`: {:?}",
@@ -1211,7 +1239,36 @@ fn dx12_matches_wgpu_hal() {
     let Some(gpu) = gpu(wgpu::Backends::DX12, "dx12") else {
         return;
     };
-    compare(&gpu, Backend::Dxil, |case, shader, layout| {
+    compare(&gpu, Backend::Dxil, None, dx12_hlsl(cg::ShaderModel::V6_0));
+}
+
+#[test]
+fn dx12_at_shader_model_6_5_matches_wgpu_hal() {
+    let Some(gpu) = gpu_at(
+        wgpu::Backends::DX12,
+        "dx12",
+        Some(wgpu::DxcShaderModel::V6_5),
+    ) else {
+        return;
+    };
+    let model = cg::ShaderModel::V6_5;
+    compare(&gpu, Backend::Dxil, Some(model), dx12_hlsl(model));
+}
+
+/// DXBC from FXC runs through wgpu's DXIL passthrough, as wgpu-hal's own FXC output does.
+#[cfg(windows)]
+#[test]
+fn dx12_at_shader_model_5_1_matches_wgpu_hal_with_fxc() {
+    let Some(gpu) = gpu_at(wgpu::Backends::DX12, "dx12", None) else {
+        return;
+    };
+    let model = cg::ShaderModel::V5_1;
+    compare(&gpu, Backend::Dxil, Some(model), dx12_hlsl(model));
+}
+
+/// Requires that wgpu-hal wrote the HLSL we write for `model`, for every stage of the case.
+fn dx12_hlsl(model: cg::ShaderModel) -> impl Fn(&Case, &Shader, &cg::PipelineLayout) {
+    move |case, shader, layout| {
         for pass in &case.passes {
             let stages = match *pass {
                 Pass::Render {
@@ -1224,7 +1281,7 @@ fn dx12_matches_wgpu_hal() {
             };
             for (name, stage, fs_inputs, multisampled) in stages {
                 let (source, translated) = shader
-                    .hlsl(layout, name, fs_inputs.as_deref(), multisampled)
+                    .hlsl_at(layout, name, fs_inputs.as_deref(), multisampled, model)
                     .unwrap();
                 let message =
                     format!("Naga generated shader for {translated:?} at {stage}:\n{source}");
@@ -1235,7 +1292,7 @@ fn dx12_matches_wgpu_hal() {
                 );
             }
         }
-    });
+    }
 }
 
 // wgpu-hal has no Vulkan backend on Apple platforms without the portability feature.
@@ -1247,7 +1304,7 @@ fn vulkan_matches_wgpu_hal() {
     let Some(gpu) = gpu(wgpu::Backends::VULKAN, "vulkan") else {
         return;
     };
-    compare(&gpu, Backend::Spirv, |case, _, layout| {
+    compare(&gpu, Backend::Spirv, None, |case, _, layout| {
         // SAFETY: the hal objects are created and destroyed here and never used by wgpu-core.
         unsafe {
             let hal = gpu
@@ -1300,7 +1357,7 @@ fn metal_matches_wgpu_hal() {
     let Some(gpu) = gpu(wgpu::Backends::METAL, "metal") else {
         return;
     };
-    compare(&gpu, Backend::Metallib, |case, shader, layout| {
+    compare(&gpu, Backend::Metallib, None, |case, shader, layout| {
         for pass in &case.passes {
             let stages = match *pass {
                 Pass::Render { vs, fs, points, .. } => vec![
@@ -1376,7 +1433,7 @@ fn metal_vertex_stage_with_an_unused_runtime_array(gpu: &Gpu) {
             },
         )]
         .into(),
-        ..request(&case, &shader, Backend::Metallib)
+        ..request(&case, &shader, Backend::Metallib, None)
     };
     let output = cg::generate(&shader, &request).unwrap();
     let vs = &output.entry_points[0];

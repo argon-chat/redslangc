@@ -597,8 +597,13 @@ pub(super) fn spv_facts(options: &spv::Options) -> Vec<(&'static str, Fact)> {
     facts
 }
 
-/// What a host can check about the DXIL target.
-pub(super) fn hlsl_facts(options: &hlsl::Options) -> Vec<(&'static str, Fact)> {
+/// What a host can check about the DXIL target; with `fxc`, of DXBC that FXC compiled.
+pub(super) fn hlsl_facts(options: &hlsl::Options, fxc: bool) -> Vec<(&'static str, Fact)> {
+    let (compiler, arguments) = if fxc {
+        ("fxc-flags", super::FXC_FLAGS)
+    } else {
+        ("arguments", DXC_ARGUMENTS)
+    };
     vec![
         (
             "shader-model",
@@ -606,8 +611,8 @@ pub(super) fn hlsl_facts(options: &hlsl::Options) -> Vec<(&'static str, Fact)> {
         ),
         ("16-bit-types", Fact::Flag(false)),
         (
-            "arguments",
-            Fact::List(DXC_ARGUMENTS.iter().map(|a| (*a).into()).collect()),
+            compiler,
+            Fact::List(arguments.iter().map(|a| (*a).into()).collect()),
         ),
         ("restrict-indexing", Fact::Flag(options.restrict_indexing)),
         (

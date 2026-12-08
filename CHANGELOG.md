@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-08)
 
 - Slang 2026.23.1, with patches (`patches/slang`, applied by `scripts/build-slang.sh`) that let
   its WGSL backend write what naga 31 accepts: `acceleration_structure` and `ray_query` types,

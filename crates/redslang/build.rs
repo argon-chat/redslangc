@@ -50,16 +50,28 @@ const RELEASE_URL: &str =
 const PREBUILT: &[(&str, &str)] = &[
     (
         "x86_64-pc-windows-msvc-mt",
-        "3d9af98ac4c55a654301b43b7627138683a1243f884812e5370fb10f88bb52e6",
+        "dabeaa05806b8e6a7dc0478a7a3c874371dd4914bc91f2cff9d4943e2d2a1398",
     ),
     (
         "x86_64-pc-windows-msvc-md",
-        "c1176caf919ba4e67e7bee28444deb99c471e79332fc159607e62723a3ac1bf8",
+        "cc793263298920dc1bcdfbab541536954f7d3b9db7108fcae777ac7aa68004a8",
     ),
-    ("x86_64-unknown-linux-gnu", ""),
-    ("aarch64-unknown-linux-gnu", ""),
-    ("aarch64-apple-darwin", ""),
-    ("x86_64-apple-darwin", ""),
+    (
+        "x86_64-unknown-linux-gnu",
+        "97df677ad045aaf909b3adb7451c9fb23c979038081f3e2624740bf998b81375",
+    ),
+    (
+        "aarch64-unknown-linux-gnu",
+        "792d3c7fee97d52737cb4a9fe1a724bfdf77bfe7844715a0dd687a0c46514b61",
+    ),
+    (
+        "aarch64-apple-darwin",
+        "a464f29ed7cd661ff6146bd6702e63c4e5636a79388ba8b3657288ed26ca0358",
+    ),
+    (
+        "x86_64-apple-darwin",
+        "29383433f64a71c444736ac42e420b895eb2b8e4006a6a76a4ab02084882bc05",
+    ),
 ];
 
 const MAX_ARCHIVE_BYTES: u64 = 1 << 30;

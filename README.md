@@ -244,12 +244,15 @@ checks it against the sha256 in its `PREBUILT` table and unpacks it into `$CARGO
 (`REDSLANG_CACHE_DIR` overrides the location). Nothing is downloaded on docs.rs.
 
 The patches make the WGSL backend write what naga accepts: `acceleration_structure` and
-`ray_query`, `RayQuery` methods as naga's ray query builtins, `binding_array` for arrays of
-acceleration structures and constant buffers, and the `enable` directives these need
-(`wgpu_ray_query`, `wgpu_binding_array`). A module function can ask for any other directive
-with Slang's `__wgsl_extension(name)` modifier; every shader that calls it gets `enable name;`.
-Each patch starts with a description of what it changes, and the archives carry them under
-`licenses/slang-patches`.
+`ray_query`, `RayQuery` methods as naga's ray query builtins, and the `enable` directives these
+and `binding_array` need (`wgpu_ray_query`, `wgpu_binding_array`). Tint rejects those
+directives, so WGSL that uses resource arrays or ray queries is for naga only. A `RayQuery`
+must be a local variable, and arrays of acceleration structures are refused until naga can
+index them. A module function can ask for any other directive with Slang's
+`__wgsl_extension(name)` modifier; every shader that calls it gets `enable name;`. Each patch
+starts with a description of what it changes, the archives carry them under
+`licenses/slang-patches`, and their `VERSION` (like `redslangc --version`) reads
+`2026.23.1+redslang.<hash of the patches>`.
 
 To build offline, or against your own Slang, point `REDSLANG_SLANG_DIR` at a directory made by
 `scripts/build-slang.sh`, which applies the patches:

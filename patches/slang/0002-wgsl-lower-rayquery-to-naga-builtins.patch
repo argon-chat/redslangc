@@ -9,7 +9,9 @@ RayTMin, the object-space ray and the triangle vertex positions have no naga cou
 stay unavailable on WGSL.
 
 naga accepts a ray query operand only when it names a local variable of the function that
-uses it, so WGSL legalization force-inlines functions that take a RayQuery.
+uses it, so WGSL legalization force-inlines functions that take a RayQuery, and refuses
+(E56111) a RayQuery kept in a struct, in an array or at module scope, which would otherwise
+trace with copies.
 
 Applied by redslangc's scripts/build-slang.sh on top of Slang v2026.23.1, after patch 1.
 
@@ -304,10 +306,18 @@ index c0ec3ea..001637f 100644
              uint iCandidateOrCommitted = $(candidateOrCommitted);
              return spirv_asm
 diff --git a/source/slang/ir-passes/slang-ir-wgsl-legalize.cpp b/source/slang/ir-passes/slang-ir-wgsl-legalize.cpp
-index 1afffdf..e276047 100644
+index 1afffdf..cb55d99 100644
 --- a/source/slang/ir-passes/slang-ir-wgsl-legalize.cpp
 +++ b/source/slang/ir-passes/slang-ir-wgsl-legalize.cpp
-@@ -99,8 +99,31 @@ static void legalizeCall(IRCall* call)
+@@ -7,6 +7,7 @@
+ #include "slang/ir/slang-ir-insts.h"
+ #include "slang/ir/slang-ir-util.h"
+ #include "slang/ir/slang-ir.h"
++#include "slang/slang-rich-diagnostics.h"
+ 
+ namespace Slang
+ {
+@@ -99,8 +100,62 @@ static void legalizeCall(IRCall* call)
      }
  }
  
@@ -328,6 +338,37 @@ index 1afffdf..e276047 100644
 +    return false;
 +}
 +
++static bool containsRayQuery(IRType* type)
++{
++    while (auto arrayType = as<IRArrayTypeBase>(type))
++        type = arrayType->getElementType();
++    if (as<IRRayQueryType>(type))
++        return true;
++    if (auto structType = as<IRStructType>(type))
++    {
++        for (auto field : structType->getFields())
++        {
++            if (containsRayQuery(field->getFieldType()))
++                return true;
++        }
++    }
++    return false;
++}
++
++// For the same reason a ray query in a struct, in an array or at module scope cannot be used:
++// each use would trace with a copy.
++static void checkRayQueryPlacement(IRInst* var, DiagnosticSink* sink)
++{
++    auto ptrType = as<IRPtrTypeBase>(var->getDataType());
++    if (!ptrType)
++        return;
++    auto type = ptrType->getValueType();
++    if (var->getOp() == kIROp_Var && as<IRRayQueryType>(type))
++        return;
++    if (containsRayQuery(type))
++        sink->diagnose(Diagnostics::RayQueryNotLocalVariableInWgsl{.location = var->sourceLoc});
++}
++
  static void legalizeFunc(IRFunc* func)
  {
 +    if (takesRayQuery(func) && !func->findDecoration<IRForceInlineDecoration>())
@@ -339,6 +380,16 @@ index 1afffdf..e276047 100644
      // Insert casts to convert integer return types
      auto funcReturnType = func->getResultType();
      if (isIntegralType(funcReturnType))
+@@ -153,6 +208,9 @@ static void legalizeSwitch(IRSwitch* switchInst)
+ 
+ static void processInst(IRInst* inst, TargetProgram* targetProgram, DiagnosticSink* sink)
+ {
++    if (inst->getOp() == kIROp_Var || inst->getOp() == kIROp_GlobalVar)
++        checkRayQueryPlacement(inst, sink);
++
+     switch (inst->getOp())
+     {
+     case kIROp_Call:
 diff --git a/source/slang/slang-capabilities.capdef b/source/slang/slang-capabilities.capdef
 index d501208..6962b13 100644
 --- a/source/slang/slang-capabilities.capdef
@@ -352,3 +403,21 @@ index d501208..6962b13 100644
  /// Capabilities needed for compute-shader rayquery and motion-blur
  /// [Compound]
  alias raytracing_motionblur =  raytracing + motionblur_nv | cuda;
+diff --git a/source/slang/slang-diagnostics.lua b/source/slang/slang-diagnostics.lua
+index fd0265b..1d67c18 100644
+--- a/source/slang/slang-diagnostics.lua
++++ b/source/slang/slang-diagnostics.lua
+@@ -6563,6 +6563,13 @@ warning(
+     span { loc = "location", message = "the entry point runs with ~targetWaveSize:int-lane waves, so code that assumes ~waveSize:int lanes per wave computes wrong results" }
+ )
+ 
++err(
++    "ray-query-not-local-variable-in-wgsl",
++    56111,
++    "a RayQuery must be a local variable of its own in WGSL",
++    span { loc = "location", message = "WGSL can only trace with a 'ray_query' that is a local variable of the function using it, so a RayQuery cannot be kept in a struct, in an array or at module scope." }
++)
++
+ -- SPIRV (57001-57007)
+ 
+ warning(

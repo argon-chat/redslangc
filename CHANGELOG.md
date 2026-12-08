@@ -4,10 +4,18 @@
 
 - Slang 2026.23.1, with patches (`patches/slang`, applied by `scripts/build-slang.sh`) that let
   its WGSL backend write what naga 31 accepts: `acceleration_structure` and `ray_query` types,
-  `RayQuery` methods and `TraceRayInline` as naga's ray query builtins, `binding_array` for
-  arrays of acceleration structures and constant buffers, and the `enable wgpu_ray_query;` and
-  `enable wgpu_binding_array;` directives they need. Functions that take a `RayQuery` are
-  inlined, since naga needs the query to be a local variable.
+  `RayQuery` methods and `TraceRayInline` as naga's ray query builtins, and the
+  `enable wgpu_ray_query;` and `enable wgpu_binding_array;` directives naga needs. The version
+  reads `2026.23.1+redslang.<hash of the patches>` (`redslangc --version`, `slang_version()`
+  and the archives' `VERSION`).
+- `wgpu_*` directives are naga's own and Tint rejects them: every shader that uses an array of
+  textures or samplers now gets `enable wgpu_binding_array;`, and one that uses a ray query
+  `enable wgpu_ray_query;`, so such WGSL is for naga only.
+- A `RayQuery` must be a local variable: functions that take one are inlined, and one kept in a
+  struct, in an array or at module scope is refused (E56111).
+- Arrays of acceleration structures are refused (E56110): naga 31.0.1 panics validating a
+  non-constant index into a `binding_array<acceleration_structure>`. Arrays of constant
+  buffers stay one uniform buffer holding an array, as before.
 - Slang 2026.23 refuses `SampleCmp` and `GatherCmp` on a non-depth texture for WGSL with a
   static assertion in its core module; the diagnostic keeps the assertion's text.
 - WGSL output changes with the new Slang: `loop` instead of `for(;;)`, parenthesised

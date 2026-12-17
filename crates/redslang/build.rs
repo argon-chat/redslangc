@@ -11,10 +11,22 @@ use sha2::{Digest, Sha256};
 
 const DXC_RELEASE: &str = "v1.9.2609";
 const DXC: &[(&str, &str)] = &[
-    ("x86_64-pc-windows-msvc", ""),
-    ("x86_64-unknown-linux-gnu", ""),
-    ("aarch64-unknown-linux-gnu", ""),
-    ("aarch64-apple-darwin", ""),
+    (
+        "x86_64-pc-windows-msvc",
+        "1f2b426ed37d5c93b924731b6e144f9e68ef57fa4fc4e9f8177c8aac03bcff91",
+    ),
+    (
+        "x86_64-unknown-linux-gnu",
+        "f99d3b414d4f402fe94828de46c1f8a3e5428c031936dd46ebe06ad6565f2cdb",
+    ),
+    (
+        "aarch64-unknown-linux-gnu",
+        "35eb5f7304dfe84168ea01b7dd03764bc484e3ab96df47e669c48a222abfe290",
+    ),
+    (
+        "aarch64-apple-darwin",
+        "19659e0cb0a16d54b09e54d47f7aeb394d27e480e6ae938034e446f0c4daf55d",
+    ),
 ];
 
 const SLANG_VERSION: &str = "2026.23.1";
@@ -229,11 +241,6 @@ fn dxcompiler() -> Result<Option<PathBuf>, String> {
     let Some(&(_, sha256)) = DXC.iter().find(|d| d.0 == target) else {
         return Ok(None);
     };
-    if sha256.len() != 64 {
-        return Err(format!(
-            "missing SHA-256 pin for DXC {DXC_RELEASE} on {target}"
-        ));
-    }
     let dir = cache_root().join(format!("dxc-{DXC_RELEASE}-{target}-{}", &sha256[..12]));
     let library = dir.join(dxc_library_name());
     if dir.join(".complete").is_file() {

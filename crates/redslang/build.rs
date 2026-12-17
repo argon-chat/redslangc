@@ -15,7 +15,6 @@ const DXC: &[(&str, &str)] = &[
     ("x86_64-unknown-linux-gnu", ""),
     ("aarch64-unknown-linux-gnu", ""),
     ("aarch64-apple-darwin", ""),
-    ("x86_64-apple-darwin", ""),
 ];
 
 const SLANG_VERSION: &str = "2026.23.1";
@@ -220,6 +219,13 @@ fn dxcompiler() -> Result<Option<PathBuf>, String> {
         return Ok(Some(library));
     }
     let target = env::var("TARGET").map_err(|e| e.to_string())?;
+    if target == "x86_64-apple-darwin" {
+        return Err(
+            "no DXC prebuilt for Intel macOS. Set REDSLANG_DXC_DIR to a directory containing \
+             your own libdxcompiler.dylib, or use REDSLANG_DXC_DIR=none to build without DXC."
+                .into(),
+        );
+    }
     let Some(&(_, sha256)) = DXC.iter().find(|d| d.0 == target) else {
         return Ok(None);
     };

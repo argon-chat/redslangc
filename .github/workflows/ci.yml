@@ -59,9 +59,6 @@ jobs:
           - name: macos-aarch64
             os: macos-15
             require: dxc,metal
-          - name: macos-x86_64
-            os: macos-15-intel
-            require: dxc
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
       REDSLANG_REQUIRE_BACKENDS: ${{ matrix.require }}

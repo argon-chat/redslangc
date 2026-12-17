@@ -236,6 +236,10 @@ impl Dxc {
         let paths = Self::search_paths();
         match paths.iter().find(|p| p.is_file()) {
             Some(path) => Self::load_from(path),
+            None if cfg!(all(target_os = "macos", target_arch = "x86_64")) => Err(format!(
+                "no bundled DXC for Intel macOS. Set {DXC_VARIABLE} to your own {LIBRARY} \
+                 or run redslangc on a supported host"
+            )),
             None => Err(format!(
                 "{LIBRARY} not found (looked for {}). Copy it beside the program from the \
                  redslangc release for this platform (https://github.com/argon-chat/redslangc/releases), \

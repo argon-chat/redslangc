@@ -21,7 +21,7 @@ cargo install --locked redslangc
 ```
 
 or download a binary from the [releases](https://github.com/argon-chat/redslangc/releases)
-(Windows x86_64, Linux x86_64 and arm64, macOS arm64 and x86_64). Each archive includes
+(Windows x86_64, Linux x86_64 and arm64, macOS arm64). Each archive includes
 the `dxcompiler` shared library beside `redslangc` for [backend code](#backend-code). Keep both
 files together. Linux requires glibc 2.35 or newer and macOS requires version 11 or newer.
 
@@ -285,11 +285,13 @@ public __attributeTarget(VarDeclBase) attribute_syntax [Texels(format : string)]
 DXIL is compiled by DXC, loaded at run time: from `--dxc PATH` or `$REDSLANG_DXC` (the library
 or a directory holding it) when given, else from beside the program (and, in debug builds, from
 where the build downloaded it). With the `codegen` feature, `build.rs` downloads
-the SHA-256-checked [DXC prebuilt](#dxc) for the five release platforms. A network failure
+the SHA-256-checked [DXC prebuilt](#dxc) for the four release platforms. A network failure
 warns and leaves DXIL unavailable unless you supply the library. Set `REDSLANG_DXC_DIR` at
 build time to a directory holding `dxcompiler.dll`, `libdxcompiler.so` or `libdxcompiler.dylib`,
 or set it to `none` to skip DXC. DXC validates and signs DXIL itself without `dxil.dll`.
-Metallib needs macOS with Xcode's `metal` tool.
+Intel macOS has no redslangc release or DXC prebuilt. To build there, supply your own
+`libdxcompiler.dylib` with `REDSLANG_DXC_DIR` or use `REDSLANG_DXC_DIR=none` for a build without
+bundled DXC. Metallib needs macOS with Xcode's `metal` tool.
 
 ## Targets and platforms
 
@@ -356,7 +358,7 @@ builds the upstream `dxcompiler` shared target from
 and its submodules. This keeps DXC's allocator and LLVM initialization and shutdown inside
 the library. DXC's fixed version header names the redslang build and the pinned commit in
 `llvm.ident`. Changing this string changes the DXIL and its hashes. The workflow runs the
-codegen tests and compares the DXIL bytes from two runs of the packaged CLI and across all five hosts.
+codegen tests and compares the DXIL bytes from two runs of the packaged CLI and across all four hosts.
 
 For a local build, run `scripts/build-dxc.sh /tmp/dxc-work /tmp/dxc-out` with a fresh work
 directory, git, Python 3, CMake, Ninja and a C++17 compiler (a Visual Studio developer shell

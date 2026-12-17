@@ -28,8 +28,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
     env:
       TARGET: ${{ matrix.target }}
       RUSTFLAGS: ${{ matrix.rustflags }}
@@ -136,7 +134,7 @@ jobs:
           path: blobs
       - run: |
           hosts=(blobs/dxil-*)
-          test "${#hosts[@]}" -eq 5
+          test "${#hosts[@]}" -eq 4
           for host in "${hosts[@]:1}"; do
             diff -r "${hosts[0]}" "$host"
           done

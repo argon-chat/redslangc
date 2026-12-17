@@ -3,8 +3,13 @@ name: dxc prebuilt
 on:
   push:
     branches: [dxc-from-source]
-    paths: ['scripts/build-dxc.sh', '.github/workflows/dxc.yml']
+    paths: ['scripts/build-dxc.sh']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the checked archives as a new DXC prebuilt release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +34,9 @@ jobs:
             target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
       - name: Install Ninja
@@ -53,7 +61,7 @@ jobs:
           scripts/build-dxc.sh "$work/dxc" "$work/out"
           elapsed=$(( $(date +%s) - start ))
           echo "::notice title=$TARGET::built in $elapsed s"
-          read -r tag commit < "$work/out/VERSION"
+          read -r tag _ < "$work/out/VERSION"
           archive="dxc-${tag#v}-$TARGET.tar.gz"
           tar -czf "$archive" -C "$work/out" .
           sha256sum "$archive"
@@ -61,20 +69,27 @@ jobs:
           echo "$TARGET $elapsed s" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: dxc-${{ matrix.target }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
           compression-level: 0
 
-  publish:
-    if: github.event_name == 'workflow_dispatch'
+  verify:
     needs: build
+    uses: ./.github/workflows/package.yml
+    with:
+      candidate: true
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: verify
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: dxc-*
           path: dist
           merge-multiple: true
       - name: Publish new prebuilt
@@ -84,6 +99,10 @@ jobs:
         run: |
           sha256sum *.tar.gz | tee SHA256SUMS
           read -r tag commit < <(tar -xOf dxc-*-x86_64-unknown-linux-gnu.tar.gz ./VERSION)
+          if gh release view "dxc-$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::dxc-$tag already exists. Choose a new DXC tag."
+            exit 1
+          fi
           gh release create "dxc-$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "DXC $tag for redslang" --latest=false \
             --notes "dxcompiler built from https://github.com/microsoft/DirectXShaderCompiler/tree/$commit with the built-in validator. See licenses/ in each archive for the NCSA license and third-party notices." \

@@ -237,9 +237,9 @@ impl Dxc {
         match paths.iter().find(|p| p.is_file()) {
             Some(path) => Self::load_from(path),
             None => Err(format!(
-                "{LIBRARY} not found (looked for {}). Get it from Microsoft's DXC release \
-                 (https://github.com/microsoft/DirectXShaderCompiler/releases) and put it beside \
-                 the program, or set {DXC_VARIABLE} to its path",
+                "{LIBRARY} not found (looked for {}). Copy it beside the program from the \
+                 redslangc release for this platform (https://github.com/argon-chat/redslangc/releases), \
+                 or set {DXC_VARIABLE} to its path",
                 paths
                     .iter()
                     .map(|p| p.display().to_string())
@@ -253,15 +253,7 @@ impl Dxc {
     pub fn load_from(path: &Path) -> Result<Dxc, String> {
         let path = library_path(path);
         let fail = |what: &str| format!("{}: {what}", path.display());
-        let library = open(&path).map_err(|e| {
-            let mut message = fail(&e.to_string());
-            if cfg!(target_os = "linux") && message.contains("GLIBC_") {
-                message.push_str(
-                    " (Microsoft's libdxcompiler.so needs glibc 2.38 or newer, e.g. Ubuntu 24.04)",
-                );
-            }
-            message
-        })?;
+        let library = open(&path).map_err(|e| fail(&e.to_string()))?;
         // SAFETY: `DxcCreateInstance` has this signature in every DXC release.
         let create = unsafe { library.get::<CreateInstance>(b"DxcCreateInstance\0") }
             .map_err(|e| fail(&e.to_string()))?;

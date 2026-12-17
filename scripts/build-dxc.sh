@@ -15,6 +15,8 @@ if [ "$(git -C "$src" rev-parse HEAD)" != "$commit" ]; then
   echo "DirectXShaderCompiler $tag must resolve to $commit" >&2
   exit 1
 fi
+# gen_version.py uses git's abbreviated hash in llvm.ident, part of every DXIL blob.
+git -C "$src" config core.abbrev 9
 git -C "$src" submodule update --init --recursive --depth 1
 
 case "$(uname -s)" in
@@ -33,11 +35,12 @@ case "$(uname -s)" in
 esac
 
 cmake -S "$src" -B "$build" -G Ninja -C "$src/cmake/caches/PredefinedParams.cmake" \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DCMAKE_BUILD_TYPE=Release -DHLSL_OFFICIAL_BUILD=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DHLSL_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_TESTS=OFF -DSPIRV_BUILD_TESTS=OFF \
   -DSPIRV_WERROR=OFF -DLLVM_PARALLEL_LINK_JOBS=1 "${flags[@]}"
 cmake --build "$build" --target dxcompiler --parallel 4
 
+grep -F '#define RC_PRODUCT_VERSION' "$build/utils/version/dxcversion.inc"
 mkdir -p "$out/licenses"
 cp -L "$build/$library" "$out/"
 cp "$licenses"/* "$out/licenses/"

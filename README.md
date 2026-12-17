@@ -354,8 +354,9 @@ The [DXC prebuilt](https://github.com/argon-chat/redslangc/actions/workflows/dxc
 builds the upstream `dxcompiler` shared target from
 [DirectXShaderCompiler v1.9.2609](https://github.com/microsoft/DirectXShaderCompiler/tree/01b62ad47db7dee3dd33f90e7339cf9e860b3f93)
 and its submodules. This keeps DXC's allocator and LLVM initialization and shutdown inside
-the library. Each host builds the same compiler and validator. The workflow runs the codegen
-tests and compares the DXIL bytes from two runs of the packaged CLI and across all five hosts.
+the library. DXC's fixed version header names the redslang build and the pinned commit in
+`llvm.ident`. Changing this string changes the DXIL and its hashes. The workflow runs the
+codegen tests and compares the DXIL bytes from two runs of the packaged CLI and across all five hosts.
 
 For a local build, run `scripts/build-dxc.sh /tmp/dxc-work /tmp/dxc-out` with a fresh work
 directory, git, Python 3, CMake, Ninja and a C++17 compiler (a Visual Studio developer shell

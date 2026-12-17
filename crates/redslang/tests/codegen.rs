@@ -142,8 +142,9 @@ fn dxil_is_signed() {
     assert_eq!(blobs.len(), 2);
     for blob in blobs {
         assert_eq!(&blob.code[..4], b"DXBC");
-        // D3D12 refuses a container whose hash is left zero (`-Vd`).
-        assert!(blob.code[4..20].iter().any(|b| *b != 0));
+        let digest = &blob.code[4..20];
+        assert_ne!(digest, [0; 16], "unsigned DXIL");
+        assert_ne!(digest, [2; 16], "DXC preview validation bypass");
     }
 }
 

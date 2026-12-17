@@ -1,0 +1,146 @@
+name: package
+
+on:
+  workflow_call:
+    inputs:
+      candidate:
+        description: Test the DXC artifacts built by the calling workflow
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            rustflags: -C target-feature=+crt-static
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      REDSLANG_CACHE_DIR: ${{ github.workspace }}/prebuilt
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.candidate
+        with:
+          name: dxc-${{ matrix.target }}
+      - name: Use the candidate library
+        if: inputs.candidate
+        shell: bash
+        run: |
+          mkdir candidate
+          tar -xzf dxc-*-"$TARGET".tar.gz -C candidate
+          echo "REDSLANG_DXC_DIR=$GITHUB_WORKSPACE/candidate" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p redslangc
+
+      - name: Package and extract
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'test' }}
+        run: |
+          name="redslangc-$VERSION-$TARGET"
+          case "$RUNNER_OS" in
+            Windows) library=dxcompiler.dll; exe=redslangc.exe ;;
+            Linux) library=libdxcompiler.so; exe=redslangc ;;
+            macOS) library=libdxcompiler.dylib; exe=redslangc ;;
+          esac
+          mkdir "$name" extracted
+          cp "target/release/$exe" LICENSE README.md CHANGELOG.md "$name/"
+          cp -r prebuilt/slang-*/licenses "$name/licenses"
+          dxc=(prebuilt/dxc-*-"$TARGET"-*)
+          if [ -n "${REDSLANG_DXC_DIR:-}" ]; then dxc=(candidate); fi
+          test "${#dxc[@]}" -eq 1
+          cp "${dxc[0]}/$library" "$name/"
+          cp -r "${dxc[0]}/licenses" "$name/licenses/dxc"
+          diff -r licenses/dxc "$name/licenses/dxc"
+          case "$RUNNER_OS" in
+            Linux)
+              for binary in "$name/$exe" "$name/$library"; do
+                versions=$(readelf --version-info "$binary")
+                for limit in GLIBC_2.35 GLIBCXX_3.4.30 CXXABI_1.3.13; do
+                  prefix=${limit%_*}
+                  highest=$(grep -oE "${prefix}_[0-9.]+" <<< "$versions" | sort -Vu | tail -1)
+                  echo "$binary: $highest"
+                  test "$(printf '%s\n' "$highest" "$limit" | sort -V | tail -1)" = "$limit"
+                done
+              done
+              ;;
+            macOS)
+              for binary in "$name/$exe" "$name/$library"; do
+                otool -L "$binary"
+                otool -l "$binary" | grep -E 'minos +11\.0(\.0)?$'
+              done
+              ;;
+          esac
+          if [ "$RUNNER_OS" = Windows ]; then
+            asset="$name.zip"
+            7z a -tzip "$asset" "$name" >/dev/null
+            7z x "$asset" -oextracted >/dev/null
+          else
+            asset="$name.tar.gz"
+            tar -czf "$asset" "$name"
+            tar -xzf "$asset" -C extracted
+          fi
+          echo "$asset: $(wc -c < "$asset") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+          echo "CLI=extracted/$name/$exe" >> "$GITHUB_ENV"
+
+      - name: Check packaged DXIL in separate processes
+        shell: bash
+        run: |
+          unset REDSLANG_DXC REDSLANG_DXC_DIR DYLD_LIBRARY_PATH LD_LIBRARY_PATH
+          python scripts/check-dxil.py "$CLI" dxil
+      - name: Check the candidate validator
+        if: inputs.candidate
+        run: cargo test --locked -p redslang --features codegen --test codegen
+        env:
+          REDSLANG_REQUIRE_BACKENDS: dxc
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dxil-${{ matrix.target }}
+          path: dxil/*.dxil
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type == 'tag' && !inputs.candidate
+        with:
+          name: redslangc-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          compression-level: 0
+
+  compare:
+    name: Compare DXIL across release hosts
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: dxil-*
+          path: blobs
+      - run: |
+          hosts=(blobs/dxil-*)
+          test "${#hosts[@]}" -eq 4
+          for host in "${hosts[@]:1}"; do
+            diff -r "${hosts[0]}" "$host"
+          done

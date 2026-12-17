@@ -236,10 +236,14 @@ impl Dxc {
         let paths = Self::search_paths();
         match paths.iter().find(|p| p.is_file()) {
             Some(path) => Self::load_from(path),
+            None if cfg!(all(target_os = "macos", target_arch = "x86_64")) => Err(format!(
+                "no bundled DXC for Intel macOS. Set {DXC_VARIABLE} to your own {LIBRARY} \
+                 or run redslangc on a supported host"
+            )),
             None => Err(format!(
-                "{LIBRARY} not found (looked for {}). Get it from Microsoft's DXC release \
-                 (https://github.com/microsoft/DirectXShaderCompiler/releases) and put it beside \
-                 the program, or set {DXC_VARIABLE} to its path",
+                "{LIBRARY} not found (looked for {}). Build dxcompiler with scripts/build-dxc.sh \
+                 from https://github.com/argon-chat/redslangc and set {DXC_VARIABLE} to its path, \
+                 or use a redslangc release on a supported host",
                 paths
                     .iter()
                     .map(|p| p.display().to_string())
@@ -254,13 +258,18 @@ impl Dxc {
         let path = library_path(path);
         let fail = |what: &str| format!("{}: {what}", path.display());
         let library = open(&path).map_err(|e| {
-            let mut message = fail(&e.to_string());
-            if cfg!(target_os = "linux") && message.contains("GLIBC_") {
-                message.push_str(
-                    " (Microsoft's libdxcompiler.so needs glibc 2.38 or newer, e.g. Ubuntu 24.04)",
+            let error = fail(&e.to_string());
+            if cfg!(target_os = "linux")
+                && ["GLIBC_", "GLIBCXX_", "CXXABI_"]
+                    .iter()
+                    .any(|v| error.contains(v))
+            {
+                return format!(
+                    "{error}. This library requires a newer glibc or libstdc++. Upgrade the \
+                     system runtime or set {DXC_VARIABLE} to a locally built {LIBRARY}"
                 );
             }
-            message
+            error
         })?;
         // SAFETY: `DxcCreateInstance` has this signature in every DXC release.
         let create = unsafe { library.get::<CreateInstance>(b"DxcCreateInstance\0") }

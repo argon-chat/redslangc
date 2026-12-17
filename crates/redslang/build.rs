@@ -1,7 +1,6 @@
 //! Links a static Slang build: `REDSLANG_SLANG_DIR` if set, else the pinned prebuilt archive for
-//! the target, downloaded once, checked against its sha256 and cached. With the `codegen`
-//! feature, fetches Microsoft's `dxcompiler` library the same way for targets with an official
-//! DXC release; DXC is optional at run time, so failing to download it only warns.
+//! the target, downloaded once, checked against its sha256 and cached. The optional codegen
+//! feature also fetches the shared DXC build from the redslangc releases.
 
 use std::env;
 use std::fs;
@@ -11,32 +10,26 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 const DXC_RELEASE: &str = "v1.9.2609";
-const DXC_URL: &str =
-    "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609";
-
-/// Official DXC archives per target: archive, sha256, the library inside it, and the licence
-/// files and release notes (which hold the licence table) copied into `licenses/`.
-const DXC: &[(&str, &str, &str, &str, &[&str])] = &[
+const _: () = assert!(
+    matches!(DXC_RELEASE.as_bytes(), [b'v', b'0'..=b'9', ..]),
+    "DXC_RELEASE must be the upstream tag (e.g. v1.9.2609) without the dxc- prefix"
+);
+const DXC: &[(&str, &str)] = &[
     (
         "x86_64-pc-windows-msvc",
-        "dxc_2026_09_29.zip",
-        "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1",
-        "bin/x64/dxcompiler.dll",
-        &["LICENSE-LLVM.txt", "LICENSE-MS.txt", "LICENCE-MIT.txt"],
-    ),
-    (
-        "aarch64-pc-windows-msvc",
-        "dxc_2026_09_29.zip",
-        "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1",
-        "bin/arm64/dxcompiler.dll",
-        &["LICENSE-LLVM.txt", "LICENSE-MS.txt", "LICENCE-MIT.txt"],
+        "1f2b426ed37d5c93b924731b6e144f9e68ef57fa4fc4e9f8177c8aac03bcff91",
     ),
     (
         "x86_64-unknown-linux-gnu",
-        "linux_dxc_2026_09_28.x86_x64.tar.gz",
-        "96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1",
-        "lib/libdxcompiler.so",
-        &["LICENSE-LLVM.txt", "LICENSE-MS.txt", "ReleaseNotes.md"],
+        "f99d3b414d4f402fe94828de46c1f8a3e5428c031936dd46ebe06ad6565f2cdb",
+    ),
+    (
+        "aarch64-unknown-linux-gnu",
+        "35eb5f7304dfe84168ea01b7dd03764bc484e3ab96df47e669c48a222abfe290",
+    ),
+    (
+        "aarch64-apple-darwin",
+        "19659e0cb0a16d54b09e54d47f7aeb394d27e480e6ae938034e446f0c4daf55d",
     ),
 ];
 
@@ -68,10 +61,6 @@ const PREBUILT: &[(&str, &str)] = &[
     (
         "aarch64-apple-darwin",
         "4b47eefde7ac3e6152907eb3ff0843fd0b15ff8c9f5901e2a5150cb481adadd1",
-    ),
-    (
-        "x86_64-apple-darwin",
-        "7702e795d020f20ef0d405554e03810c88fd68a2d8f63469ef07b3f8bade0ed2",
     ),
 ];
 
@@ -168,6 +157,13 @@ fn prebuilt_key() -> Result<String, String> {
 
 fn prebuilt() -> Result<PathBuf, String> {
     let key = prebuilt_key()?;
+    if key == "x86_64-apple-darwin" {
+        return Err(
+            "Intel macOS is unsupported and has no Slang or DXC prebuilt. \
+             Use macOS arm64 or another supported host."
+                .into(),
+        );
+    }
     let Some((_, sha256)) = PREBUILT
         .iter()
         .find(|(k, sha256)| *k == key && !sha256.is_empty())
@@ -192,27 +188,21 @@ fn prebuilt() -> Result<PathBuf, String> {
         }
         Fetch::Corrupt(message) => message,
     })?;
-    install(&dir, sha256, |staging| {
-        tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]))
-            .unpack(staging)
-            .map_err(|e| format!("unpacking {archive}: {e}"))
-    })?;
+    install(&dir, sha256, &archive, &bytes)?;
     Ok(dir)
 }
 
 /// Unpacks into a staging directory next to `dir` and renames it into place, so a concurrent or
 /// interrupted build never sees half a directory.
-fn install(
-    dir: &Path,
-    sha256: &str,
-    unpack: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+fn install(dir: &Path, sha256: &str, archive: &str, bytes: &[u8]) -> Result<(), String> {
     let parent = dir.parent().expect("cache dir has a parent");
     let name = dir.file_name().unwrap().to_string_lossy();
     let staging = parent.join(format!(".{name}.partial-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    unpack(&staging)?;
+    tar::Archive::new(flate2::read::GzDecoder::new(bytes))
+        .unpack(&staging)
+        .map_err(|e| format!("unpacking {archive}: {e}"))?;
     fs::write(staging.join(".complete"), sha256).map_err(|e| e.to_string())?;
     if fs::rename(&staging, dir).is_err() {
         let _ = fs::remove_dir_all(&staging);
@@ -235,7 +225,7 @@ fn dxc_library_name() -> &'static str {
 }
 
 /// The `dxcompiler` library for the target: from `REDSLANG_DXC_DIR` (`none` for no DXC), else
-/// Microsoft's pinned release, else none (no official build for the target, or no network).
+/// the pinned prebuilt, if available.
 fn dxcompiler() -> Result<Option<PathBuf>, String> {
     if let Some(dir) = env::var_os("REDSLANG_DXC_DIR").filter(|v| !v.is_empty()) {
         if dir == "none" {
@@ -248,20 +238,25 @@ fn dxcompiler() -> Result<Option<PathBuf>, String> {
         return Ok(Some(library));
     }
     let target = env::var("TARGET").map_err(|e| e.to_string())?;
-    let Some(&(_, archive, sha256, member, licenses)) = DXC.iter().find(|d| d.0 == target) else {
+    let Some(&(_, sha256)) = DXC.iter().find(|d| d.0 == target) else {
+        println!(
+            "cargo:warning=redslang: no DXC prebuilt for {target}. Build dxcompiler with \
+             scripts/build-dxc.sh from https://github.com/argon-chat/redslangc and set \
+             REDSLANG_DXC_DIR to the output directory, or set REDSLANG_DXC_DIR=none to skip DXC."
+        );
         return Ok(None);
     };
     let dir = cache_root().join(format!("dxc-{DXC_RELEASE}-{target}-{}", &sha256[..12]));
     let library = dir.join(dxc_library_name());
-    let installed = licenses
-        .iter()
-        .all(|l| dir.join("licenses").join(l).is_file());
-    if dir.join(".complete").is_file() && installed {
-        return Ok(Some(library));
+    if dir.join(".complete").is_file() {
+        return check_library(library);
     }
-    let _ = fs::remove_dir_all(&dir);
 
-    let url = format!("{DXC_URL}/{archive}");
+    let version = &DXC_RELEASE[1..];
+    let archive = format!("dxc-{version}-{target}.tar.gz");
+    let url = format!(
+        "https://github.com/argon-chat/redslangc/releases/download/dxc-{DXC_RELEASE}/{archive}"
+    );
     let bytes = match download(&url, sha256) {
         Ok(bytes) => bytes,
         Err(Fetch::Unreachable(message)) => {
@@ -273,110 +268,15 @@ fn dxcompiler() -> Result<Option<PathBuf>, String> {
         }
         Err(Fetch::Corrupt(message)) => return Err(message),
     };
-    let mut wanted = vec![(member, dxc_library_name().to_owned())];
-    wanted.extend(licenses.iter().map(|l| (*l, format!("licenses/{l}"))));
-    install(&dir, sha256, |staging| {
-        let files = if archive.ends_with(".zip") {
-            unzip(&bytes, &wanted.iter().map(|w| w.0).collect::<Vec<_>>())?
-        } else {
-            untar(&bytes, &wanted.iter().map(|w| w.0).collect::<Vec<_>>())?
-        };
-        for ((_, to), contents) in wanted.iter().zip(files) {
-            let path = staging.join(to);
-            fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            fs::write(&path, contents).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        Ok(())
-    })?;
+    install(&dir, sha256, &archive, &bytes)?;
+    check_library(library)
+}
+
+fn check_library(library: PathBuf) -> Result<Option<PathBuf>, String> {
+    if !library.is_file() {
+        return Err(format!("missing {} in DXC prebuilt", library.display()));
+    }
     Ok(Some(library))
-}
-
-/// The contents of `names` in a `.tar.gz`, in that order.
-fn untar(bytes: &[u8], names: &[&str]) -> Result<Vec<Vec<u8>>, String> {
-    let mut found = vec![None; names.len()];
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-    for entry in archive.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path().map_err(|e| e.to_string())?;
-        let path = path.to_string_lossy();
-        let path = path.trim_start_matches("./");
-        if let Some(i) = names.iter().position(|n| *n == path) {
-            let mut contents = Vec::new();
-            entry
-                .read_to_end(&mut contents)
-                .map_err(|e| e.to_string())?;
-            found[i] = Some(contents);
-        }
-    }
-    collect(names, found)
-}
-
-/// The contents of `names` in a zip archive, in that order. Only what Microsoft's archives use:
-/// stored or deflated entries, no zip64. Names compare with `\` read as `/`.
-fn unzip(bytes: &[u8], names: &[&str]) -> Result<Vec<Vec<u8>>, String> {
-    let u16_at = |at: usize| {
-        bytes
-            .get(at..at + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-    };
-    let u32_at = |at: usize| {
-        bytes
-            .get(at..at + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    let corrupt = || "corrupt zip archive".to_string();
-    let end = (0..bytes.len().saturating_sub(21))
-        .rev()
-        .find(|&at| u32_at(at) == Some(0x0605_4b50))
-        .ok_or_else(corrupt)?;
-    let count = u16_at(end + 10).ok_or_else(corrupt)? as usize;
-    let mut at = u32_at(end + 16).ok_or_else(corrupt)? as usize;
-    let mut found = vec![None; names.len()];
-    for _ in 0..count {
-        if u32_at(at) != Some(0x0201_4b50) {
-            return Err(corrupt());
-        }
-        let method = u16_at(at + 10).ok_or_else(corrupt)?;
-        let size = u32_at(at + 20).ok_or_else(corrupt)? as usize;
-        let name_len = u16_at(at + 28).ok_or_else(corrupt)? as usize;
-        let skip = u16_at(at + 30).ok_or_else(corrupt)? as usize
-            + u16_at(at + 32).ok_or_else(corrupt)? as usize;
-        let local = u32_at(at + 42).ok_or_else(corrupt)? as usize;
-        let name = bytes.get(at + 46..at + 46 + name_len).ok_or_else(corrupt)?;
-        let name = String::from_utf8_lossy(name).replace('\\', "/");
-        at += 46 + name_len + skip;
-        let Some(i) = names.iter().position(|n| *n == name) else {
-            continue;
-        };
-        if u32_at(local) != Some(0x0403_4b50) {
-            return Err(corrupt());
-        }
-        let data = local
-            + 30
-            + u16_at(local + 26).ok_or_else(corrupt)? as usize
-            + u16_at(local + 28).ok_or_else(corrupt)? as usize;
-        let raw = bytes.get(data..data + size).ok_or_else(corrupt)?;
-        found[i] = Some(match method {
-            0 => raw.to_vec(),
-            8 => {
-                let mut out = Vec::new();
-                flate2::read::DeflateDecoder::new(raw)
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("{name}: {e}"))?;
-                out
-            }
-            _ => return Err(format!("{name}: unsupported zip method {method}")),
-        });
-    }
-    collect(names, found)
-}
-
-fn collect(names: &[&str], found: Vec<Option<Vec<u8>>>) -> Result<Vec<Vec<u8>>, String> {
-    names
-        .iter()
-        .zip(found)
-        .map(|(name, contents)| contents.ok_or_else(|| format!("the archive has no {name}")))
-        .collect()
 }
 
 /// `REDSLANG_CACHE_DIR`, else `$CARGO_HOME/redslang`, so `cargo clean` does not force a download.

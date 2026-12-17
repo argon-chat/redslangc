@@ -41,9 +41,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `require`: what the runner has, so the codegen tests fail instead of skipping without
-        # it. dxc: Microsoft's dxcompiler (Windows and Linux x86_64 only); vulkan: lavapipe,
-        # installed below; metal: the runner's Metal device and Xcode's `metal`.
         include:
           - name: windows-x86_64
             os: windows-2025
@@ -57,12 +54,10 @@ jobs:
             require: dxc,vulkan
           - name: linux-aarch64
             os: ubuntu-24.04-arm
-            require: vulkan
+            require: dxc,vulkan
           - name: macos-aarch64
             os: macos-15
-            require: metal
-          - name: macos-x86_64
-            os: macos-15-intel
+            require: dxc,metal
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
       REDSLANG_REQUIRE_BACKENDS: ${{ matrix.require }}
@@ -79,6 +74,9 @@ jobs:
         with:
           key: ${{ matrix.rustflags }}
       - run: cargo test --locked --workspace
+
+  package:
+    uses: ./.github/workflows/package.yml
 
   docs:
     runs-on: ubuntu-24.04

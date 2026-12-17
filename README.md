@@ -21,10 +21,9 @@ cargo install --locked redslangc
 ```
 
 or download a binary from the [releases](https://github.com/argon-chat/redslangc/releases)
-(Windows x86_64, Linux x86_64 and arm64, macOS arm64 and x86_64). The binaries are self-contained,
-except that the Windows x86_64 and Linux x86_64 archives carry DXC's `dxcompiler` library next to
-`redslangc` for [backend code](#backend-code). The Linux one needs glibc 2.38 or newer; on an
-older system everything but DXIL still works.
+(Windows x86_64, Linux x86_64 and arm64, macOS arm64). Each archive includes
+the `dxcompiler` shared library beside `redslangc` for [backend code](#backend-code). Keep both
+files together. Linux requires glibc 2.35 or newer and macOS requires version 11 or newer.
 
 Building needs a C++17 compiler for the small shim between Rust and Slang's C++ API. The first
 build downloads a prebuilt static Slang (see [Slang](#slang)). A release build such as
@@ -151,7 +150,7 @@ kebab-case. Unknown keys are errors.
 | `layout` | the pipeline layout: WebGPU's `GPUPipelineLayoutDescriptor` with the bind group layout descriptors in place (`null` for an empty group), plus wgpu's `immediateSize`, `count`, `externalTexture` and `accelerationStructure`. Fields the blobs do not depend on (`label`, `minBindingSize`, `sampleType`, `viewDimension`, `multisampled`, `format`, the sampler `type`) are accepted and ignored |
 | `backends` | any of `spirv`, `dxil`, `metallib`; all by default |
 | `entry-points` | entry points to build; all by default |
-| `capabilities` | naga validator capabilities by name (`"SHADER_FLOAT64"`), added to naga's defaults |
+| `capabilities` | naga validator capabilities by name (`"FLOAT64"`), added to naga's defaults |
 | `subgroups` | `true` blanks `enable subgroups;` and grants `SUBGROUP` (add `SUBGROUP_BARRIER` to `capabilities` for barriers); without it the directive is a parse error, as in naga. SPIR-V is then 1.3, which every Vulkan device wgpu offers subgroups on accepts |
 | `vertex` | per vertex entry point: `fragments` and `fragment-inputs` (location sets) it is paired with, `depth-only` for a pipeline without a fragment stage, and `metal`, a list of `{"buffers": [GPUVertexBufferLayout or null], "points"}` |
 | `text` | also return the HLSL and MSL each blob was built from, for debugging |
@@ -285,15 +284,13 @@ public __attributeTarget(VarDeclBase) attribute_syntax [Texels(format : string)]
 
 DXIL is compiled by DXC, loaded at run time: from `--dxc PATH` or `$REDSLANG_DXC` (the library
 or a directory holding it) when given, else from beside the program (and, in debug builds, from
-where the build downloaded it). With the `codegen` feature, `build.rs` downloads Microsoft's
-official release (v1.9.2609, checked by sha256) for `x86_64-pc-windows-msvc`,
-`aarch64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`, the only targets it ships binaries
-for. If the download fails, the build warns and DXIL is unavailable at run time;
-`REDSLANG_DXC_DIR` names a directory holding another `dxcompiler.dll` or `libdxcompiler.so`
-instead, and `REDSLANG_DXC_DIR=none` skips DXC. Microsoft's `libdxcompiler.so` needs glibc 2.38
-or newer (Ubuntu 24.04, Debian 13); on older systems DXIL is unavailable with the loader's
-message. DXC validates and signs the DXIL itself, so `dxil.dll` is never loaded. Metallib needs
-macOS with Xcode's `metal` tool.
+where the build downloaded it). With the `codegen` feature, `build.rs` downloads
+the SHA-256-checked [DXC prebuilt](#dxc) for the four release platforms. A network failure
+warns and leaves DXIL unavailable unless you supply the library. Set `REDSLANG_DXC_DIR` at
+build time to a directory holding `dxcompiler.dll`, `libdxcompiler.so` or `libdxcompiler.dylib`,
+or set it to `none` to skip DXC. DXC validates and signs DXIL itself without `dxil.dll`.
+Windows arm64 has no DXC prebuilt. To build there, provide a local Slang build and either
+supply `dxcompiler.dll` yourself or skip DXC. Metallib needs macOS with Xcode's `metal` tool.
 
 ## Targets and platforms
 
@@ -303,9 +300,9 @@ DXIL, DXBC and SPIR-V assembly targets need external tools and are not available
 metallib come from [backend code](#backend-code) instead.
 
 Prebuilt Slang libraries exist for `x86_64-pc-windows-msvc` (both the static and the dynamic C
-runtime, picked by `+crt-static`), `x86_64-unknown-linux-gnu` (built on Ubuntu 22.04, so glibc
-2.35 or newer), `aarch64-apple-darwin` and `x86_64-apple-darwin` (macOS 11 or newer). For
-anything else, build Slang yourself as described below.
+runtime, picked by `+crt-static`), `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`
+(Ubuntu 22.04, glibc 2.35 or newer), and `aarch64-apple-darwin` (macOS 11 or newer). For anything
+else, build Slang yourself as described below.
 
 ## Slang
 
@@ -352,10 +349,32 @@ To move to a new Slang release:
 4. Run the tests. `shim/shim.cpp` refuses headers of any other version at compile time, and is
    the only code that talks to Slang's C++ API.
 
+## DXC
+
+The [DXC prebuilt](https://github.com/argon-chat/redslangc/actions/workflows/dxc.yml) workflow
+builds the upstream `dxcompiler` shared target from
+[DirectXShaderCompiler v1.9.2609](https://github.com/microsoft/DirectXShaderCompiler/tree/01b62ad47db7dee3dd33f90e7339cf9e860b3f93)
+and its submodules. This keeps DXC's allocator and LLVM initialization and shutdown inside
+the library. DXC's fixed version header names the redslang build and the pinned commit in
+`llvm.ident`. Changing this string changes the DXIL and its hashes. The workflow runs the
+codegen tests and compares the DXIL bytes from two runs of the packaged CLI and across all four hosts.
+DXC uses the host math library to fold transcendental constants, so other inputs or runtime
+versions can still produce different bytes.
+
+For a local build, run `scripts/build-dxc.sh /tmp/dxc-work /tmp/dxc-out` with a fresh work
+directory, git, Python 3, CMake, Ninja and a C++17 compiler (a Visual Studio developer shell
+on Windows). Set `REDSLANG_DXC_DIR` to the output directory for Cargo.
+
+To update DXC, change the tag and commit in `scripts/build-dxc.sh`, refresh `licenses/dxc`
+from the same sources and run the workflow with `publish` enabled. It creates a new
+`dxc-<tag>` release after verification. In `crates/redslang/build.rs`, set `DXC_RELEASE` to the
+upstream tag without the `dxc-` prefix (for example, `v1.9.2609` for `dxc-v1.9.2609`). Copy
+each host's digest from the release's `SHA256SUMS` into `DXC`.
+
 ## License
 
 MIT for the code in this repository. Release binaries and the prebuilt archives contain Slang
 (Apache-2.0 WITH LLVM-exception) and the libraries it builds with; their licenses are included
-in `licenses/`. The `dxcompiler` library in the Windows and Linux x86_64 archives is Microsoft's
-unmodified DXC release, with the licenses that come with it and the release notes holding their
-licence table in `licenses/dxc/`.
+in `licenses/`. The DXC source license (University of Illinois/NCSA), LLVM notices and
+other third-party licenses are in `licenses/dxc/` here and in the CLI archives, and in
+`licenses/` in each DXC prebuilt.

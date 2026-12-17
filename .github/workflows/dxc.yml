@@ -1,0 +1,90 @@
+name: dxc prebuilt
+
+on:
+  push:
+    branches: [dxc-from-source]
+    paths: ['scripts/build-dxc.sh', '.github/workflows/dxc.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Install Ninja
+        shell: bash
+        run: |
+          if ! command -v ninja; then
+            case "$RUNNER_OS" in
+              Linux) sudo apt-get update -q && sudo apt-get install -y -q ninja-build ;;
+              macOS) brew install ninja ;;
+              Windows) choco install ninja --no-progress -y ;;
+            esac
+          fi
+
+      - name: Build and package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          work="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then work=$(cygpath -m "$work"); fi
+          start=$(date +%s)
+          scripts/build-dxc.sh "$work/dxc" "$work/out"
+          elapsed=$(( $(date +%s) - start ))
+          echo "::notice title=$TARGET::built in $elapsed s"
+          read -r tag commit < "$work/out/VERSION"
+          archive="dxc-${tag#v}-$TARGET.tar.gz"
+          tar -czf "$archive" -C "$work/out" .
+          sha256sum "$archive"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "$TARGET $elapsed s" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish new prebuilt
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *.tar.gz | tee SHA256SUMS
+          read -r tag commit < <(tar -xOf dxc-*-x86_64-unknown-linux-gnu.tar.gz ./VERSION)
+          gh release create "dxc-$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "DXC $tag for redslang" --latest=false \
+            --notes "dxcompiler built from https://github.com/microsoft/DirectXShaderCompiler/tree/$commit with the built-in validator. See licenses/ in each archive for the NCSA license and third-party notices." \
+            ./*.tar.gz SHA256SUMS

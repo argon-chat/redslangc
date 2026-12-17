@@ -1,0 +1,42 @@
+name: verify DXC candidates
+
+on:
+  push:
+    branches: [dxc-from-source]
+    paths: ['.github/workflows/verify-dxc.yml', '.github/workflows/package.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  candidates:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [x86_64-pc-windows-msvc, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49968574373
+          name: dxc-${{ matrix.target }}
+      - env:
+          SUMS: |
+            19659e0cb0a16d54b09e54d47f7aeb394d27e480e6ae938034e446f0c4daf55d  dxc-1.9.2609-aarch64-apple-darwin.tar.gz
+            35eb5f7304dfe84168ea01b7dd03764bc484e3ab96df47e669c48a222abfe290  dxc-1.9.2609-aarch64-unknown-linux-gnu.tar.gz
+            1f2b426ed37d5c93b924731b6e144f9e68ef57fa4fc4e9f8177c8aac03bcff91  dxc-1.9.2609-x86_64-pc-windows-msvc.tar.gz
+            f99d3b414d4f402fe94828de46c1f8a3e5428c031936dd46ebe06ad6565f2cdb  dxc-1.9.2609-x86_64-unknown-linux-gnu.tar.gz
+        run: echo "$SUMS" | sha256sum --ignore-missing -c -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dxc-${{ matrix.target }}
+          path: dxc-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  verify:
+    needs: candidates
+    uses: ./.github/workflows/package.yml
+    with:
+      candidate: true

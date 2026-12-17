@@ -87,7 +87,7 @@ index 685ab7e..28bffb0 100644
              m_writer->emit(")");
              return;
 diff --git a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
-index 7b19e91..427645b 100644
+index 7b19e91..5c28a4e 100644
 --- a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
 +++ b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
 @@ -2937,7 +2937,8 @@ protected:
@@ -100,7 +100,93 @@ index 7b19e91..427645b 100644
  
  
      virtual IRVarLayout* handleGeometryStageParameterVarLayout(
-@@ -4166,6 +4167,117 @@ protected:
+@@ -3117,6 +3118,12 @@ private:
+                     layoutDecor->removeAndDeallocate();
+                     continue;
+                 }
++                else if (auto interpolation = key->findDecoration<IRInterpolationModeDecoration>())
++                {
++                    // WGSL forbids @interpolate on a field without a location.
++                    interpolation->removeAndDeallocate();
++                    continue;
++                }
+                 break;
+             }
+         }
+@@ -3495,18 +3502,70 @@ private:
+             .location = param->sourceLoc});
+     }
+
++    struct FragmentColors
++    {
++        List<IRVarOffsetAttr*> bindings;
++        bool dualSource = false;
++
++        // The wrapper returns the original result followed by the out parameters.
++        // Walk each original layout in the same order as struct flattening.
++        void collect(IRVarLayout* layout)
++        {
++            if (auto fields = as<IRStructTypeLayout>(layout->getTypeLayout()))
++            {
++                for (auto field : fields->getFieldLayoutAttrs())
++                    collect(field->getLayout());
++                return;
++            }
++            if (auto output = layout->findOffsetAttr(LayoutResourceKind::VaryingOutput))
++            {
++                // vk::index is stored in the space of the VaryingOutput resource.
++                bindings.add(output);
++                if (output->getOffset() == 0 && output->getSpace() == 1)
++                    dualSource = true;
++            }
++        }
++    };
++
+     template<LayoutResourceKind K>
+-    void ensureStructHasUserSemantic(IRStructType* structType, IRVarLayout* varLayout)
++    void ensureStructHasUserSemantic(
++        IRStructType* structType,
++        IRVarLayout* varLayout,
++        const FragmentColors* colors = nullptr)
+     {
+         // Ensure each field in an output struct type has either a system semantic or a user
+         // semantic, so that signature matching can happen correctly.
+         auto typeLayout = as<IRStructTypeLayout>(varLayout->getTypeLayout());
+         Index index = 0;
++        Index colorIndex = 0;
+         IRBuilder builder(structType);
+         for (auto field : structType->getFields())
+         {
+             auto key = field->getKey();
+-            if (auto semanticDecor = key->findDecoration<IRSemanticDecoration>())
++            auto semanticDecor = key->findDecoration<IRSemanticDecoration>();
++            if (colors && colorIndex < colors->bindings.getCount())
++            {
++                auto name = semanticDecor ? semanticDecor->getSemanticName() : UnownedStringSlice();
++                if (!name.startsWithCaseInsensitive(toSlice("sv_")) ||
++                    name.startsWithCaseInsensitive(toSlice("sv_target")))
++                {
++                    auto output = colors->bindings[colorIndex++];
++                    bool indexed = colors->dualSource && output->getOffset() == 0;
++                    if (indexed || !semanticDecor)
++                    {
++                        if (semanticDecor)
++                            semanticDecor->removeAndDeallocate();
++                        addFragmentShaderReturnValueDecoration(
++                            builder,
++                            key,
++                            indexed ? output->getSpace() : output->getOffset(),
++                            indexed);
++                        index++;
++                        continue;
++                    }
++                }
++            }
++            if (semanticDecor)
+             {
+                 if (semanticDecor->getSemanticName().startsWithCaseInsensitive(toSlice("sv_")))
+                 {
+@@ -4166,6 +4225,85 @@ protected:
      }
  
  private:
@@ -183,59 +269,34 @@ index 7b19e91..427645b 100644
 +        return output;
 +    }
 +
-+    void legalizeBlendSources(IRBuilder& builder, IRStructType* type, IRVarLayout* resultLayout)
-+    {
-+        auto layout = as<IRStructTypeLayout>(resultLayout->getTypeLayout());
-+        if (!layout)
-+            return;
-+        // vk::index is stored in the space of the VaryingOutput resource.
-+        bool dualSource = false;
-+        for (auto attr : layout->getFieldLayoutAttrs())
-+        {
-+            auto output = attr->getLayout()->findOffsetAttr(LayoutResourceKind::VaryingOutput);
-+            if (output && output->getSpace() == 1 && output->getOffset() == 0)
-+                dualSource = true;
-+        }
-+        if (!dualSource)
-+            return;
-+        UInt i = 0;
-+        for (auto field : type->getFields())
-+        {
-+            if (i >= layout->getFieldCount())
-+                break;
-+            auto output = layout->getFieldLayout(i++)->findOffsetAttr(LayoutResourceKind::VaryingOutput);
-+            if (!output || output->getOffset() != 0)
-+                continue;
-+            auto key = field->getKey();
-+            if (auto decor = key->findDecoration<IRTargetSystemValueDecoration>())
-+                decor->removeAndDeallocate();
-+            if (auto decor = key->findDecoration<IRSemanticDecoration>())
-+                decor->removeAndDeallocate();
-+            addFragmentShaderReturnValueDecoration(builder, key, output->getSpace(), true);
-+        }
-+    }
-+
      void wrapReturnValueInStruct(EntryPointInfo entryPoint)
      {
          // Wrap return value into a struct if it is not already a struct.
-@@ -4225,11 +4337,16 @@ private:
+@@ -4225,11 +4363,22 @@ private:
                      });
                  fixUpFuncType(func, flattenedStruct);
              }
 +            auto stage = entryPoint.entryPointDecor->getProfile().getStage();
++            FragmentColors colors;
++            if (stage == Stage::Fragment)
++            {
++                colors.collect(resultLayout);
++                for (auto param : getScopeStructLayout(entryPointLayout)->getFieldLayoutAttrs())
++                    colors.collect(param->getLayout());
++            }
 +            if (stage == Stage::Vertex)
 +                flattenedStruct = packClipDistances(builder, func, flattenedStruct);
              // Ensure non-overlapping semantics
              fixFieldSemanticsOfFlatStruct(flattenedStruct);
              ensureStructHasUserSemantic<LayoutResourceKind::VaryingOutput>(
                  flattenedStruct,
-                 resultLayout);
-+            if (stage == Stage::Fragment && resultLayout)
-+                legalizeBlendSources(builder, flattenedStruct, resultLayout);
+-                resultLayout);
++                resultLayout,
++                &colors);
              return;
          }
  
-@@ -4404,7 +4521,7 @@ protected:
+@@ -4404,7 +4553,7 @@ protected:
              }
          case SystemValueSemanticName::ClipDistance:
              {
@@ -244,7 +305,7 @@ index 7b19e91..427645b 100644
                  break;
              }
          case SystemValueSemanticName::CullDistance:
-@@ -4681,11 +4798,13 @@ protected:
+@@ -4681,11 +4830,13 @@ protected:
      void addFragmentShaderReturnValueDecoration(
          IRBuilder& builder,
          IRInst* returnValueStructKey,
@@ -260,7 +321,7 @@ index 7b19e91..427645b 100644
      }
  
      IRVarLayout* handleGeometryStageParameterVarLayout(
-@@ -5218,8 +5337,6 @@ protected:
+@@ -5218,8 +5369,6 @@ protected:
                  }
                  else
                  {
@@ -269,7 +330,7 @@ index 7b19e91..427645b 100644
                      result.isUnsupported = true;
                  }
              }
-@@ -5439,10 +5556,14 @@ protected:
+@@ -5439,10 +5588,14 @@ protected:
      void addFragmentShaderReturnValueDecoration(
          IRBuilder& builder,
          IRInst* returnValueStructKey,
@@ -286,7 +347,7 @@ index 7b19e91..427645b 100644
              builder.getIntValue(builder.getIntType(), IRIntegerValue(targetIndex))};
          builder.addDecoration(
              returnValueStructKey,
-@@ -5519,10 +5640,10 @@ static void retargetEntryPointParamDecorations(IRFunc* oldFunc, IRFunc* newFunc)
+@@ -5519,10 +5672,10 @@ static void retargetEntryPointParamDecorations(IRFunc* oldFunc, IRFunc* newFunc)
  // vertex — a fragment that already returns its outputs by value (e.g. `FragOut { float4 :
  // SV_Target; float : SV_Depth; }`) is handled correctly downstream, and re-wrapping it here would
  // strip the field semantics. So the struct-return trigger is gated on the vertex stage.
@@ -299,7 +360,7 @@ index 7b19e91..427645b 100644
  {
      const auto oldFunc = entryPoint.entryPointFunc;
  
-@@ -5534,7 +5655,7 @@ void legalizeShaderOutputParamsForMetal(
+@@ -5534,7 +5687,7 @@ void legalizeShaderOutputParamsForMetal(
  
      auto returnType = oldFunc->getResultType();
      const bool hasStructReturn = as<IRStructType>(returnType) != nullptr;
@@ -308,7 +369,7 @@ index 7b19e91..427645b 100644
      if (!triggerOnStructReturn && !hasOutParameters)
          return;
  
-@@ -5578,13 +5699,13 @@ void legalizeEntryPointVaryingParamsForMetal(
+@@ -5578,13 +5731,13 @@ void legalizeEntryPointVaryingParamsForMetal(
          // issue #11969, where a fragment `out float4 : SV_Target` reached Metal emit as a pointer
          // and hit an unmapped address space). The function itself decides, per stage, whether a
          // by-value struct return also triggers the lowering (vertex only) — see
@@ -324,13 +385,14 @@ index 7b19e91..427645b 100644
              break;
          default:
              break;
-@@ -5599,6 +5720,11 @@ void legalizeEntryPointVaryingParamsForWGSL(
+@@ -5599,6 +5752,12 @@ void legalizeEntryPointVaryingParamsForWGSL(
      DiagnosticSink* sink,
      List<EntryPointInfo>& entryPoints)
  {
 +    for (auto& e : entryPoints)
 +    {
-+        if (e.entryPointDecor->getProfile().getStage() == Stage::Vertex)
++        auto stage = e.entryPointDecor->getProfile().getStage();
++        if (stage == Stage::Vertex || stage == Stage::Fragment)
 +            legalizeShaderOutputParams(sink, e, false);
 +    }
      LegalizeWGSLEntryPointContext context(module, sink);

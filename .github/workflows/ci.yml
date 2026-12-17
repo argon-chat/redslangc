@@ -73,7 +73,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.rustflags }}
-      - run: cargo test --locked --workspace
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Test with this checkout's Slang patches
+        shell: bash
+        run: |
+          if ! command -v ninja >/dev/null; then
+            case "$RUNNER_OS" in
+              Linux) sudo apt-get install -y -q ninja-build ;;
+              macOS) brew install ninja ;;
+              Windows) choco install ninja --no-progress -y ;;
+            esac
+          fi
+          crt=md
+          if [[ "$RUSTFLAGS" == *+crt-static* ]]; then crt=mt; fi
+          bash scripts/with-slang.sh "$crt" cargo test --locked --workspace
 
   package:
     uses: ./.github/workflows/package.yml

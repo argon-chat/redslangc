@@ -1,0 +1,338 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 4/4] Lower clip distances and indexed fragment outputs for Metal and WGSL
+
+HLSL accepts four clip planes packed into one float4 SV_ClipDistance. Preserve
+that signature for DXC and FXC and pack the components into the vertex output
+array required by Metal and WGSL. A metal::array cannot carry [[clip_distance]],
+so use a C array at the output boundary. Lower vertex out parameters before
+legalizing WGSL to cover both ways of returning the distances.
+
+A fragment output pair with vk::location(0) and vk::index(0/1) shares one color
+attachment. Use the original varying layout to distinguish it from two render
+targets, and enable the WGSL dual_source_blending extension only on use.
+
+Applied to Slang v2026.23.1 after patch 3.
+
+diff --git a/source/slang/core.meta.slang b/source/slang/core.meta.slang
+index 92696d3..ad80f79 100644
+--- a/source/slang/core.meta.slang
++++ b/source/slang/core.meta.slang
+@@ -5245,6 +5245,9 @@ semantic sv_clipdistance
+     [require(fragment)]
+     get : float;
+ 
++    [require(fragment)]
++    get : float4;
++
+     [require(fragment)]
+     get : float[];
+ 
+@@ -5255,6 +5258,13 @@ semantic sv_clipdistance
+     [require(mesh)]
+     set : float;
+ 
++    [require(vertex)]
++    [require(geometry)]
++    [require(hull)]
++    [require(domain)]
++    [require(mesh)]
++    set : float4;
++
+     [require(vertex)]
+     [require(geometry)]
+     [require(hull)]
+diff --git a/source/slang/emission/slang-emit-c-like.cpp b/source/slang/emission/slang-emit-c-like.cpp
+index defb29f..23c39c0 100644
+--- a/source/slang/emission/slang-emit-c-like.cpp
++++ b/source/slang/emission/slang-emit-c-like.cpp
+@@ -4710,8 +4710,23 @@ void CLikeSourceEmitter::emitStructDeclarationsBlock(
+         emitSemanticsPrefix(fieldKey);
+         emitStructFieldAttributes(structType, ff, allowOffsetLayout);
+         emitMemoryQualifiers(fieldKey);
+-        emitType(fieldType, getName(fieldKey));
+-        emitSemantics(fieldKey, allowOffsetLayout);
++        auto systemValue = fieldKey->findDecoration<IRTargetSystemValueDecoration>();
++        if (getSourceLanguage() == SourceLanguage::Metal && systemValue &&
++            systemValue->getSemantic() == toSlice("clip_distance") && as<IRArrayType>(fieldType))
++        {
++            // MSL requires a C array for this attribute, not metal::array.
++            auto array = as<IRArrayType>(fieldType);
++            emitType(array->getElementType(), getName(fieldKey));
++            emitSemantics(fieldKey, allowOffsetLayout);
++            m_writer->emit("[");
++            m_writer->emit(getIntVal(array->getElementCount()));
++            m_writer->emit("]");
++        }
++        else
++        {
++            emitType(fieldType, getName(fieldKey));
++            emitSemantics(fieldKey, allowOffsetLayout);
++        }
+         emitPostDeclarationAttributesForType(fieldType);
+         emitStructDeclarationSeparator();
+         m_writer->emit("\n");
+diff --git a/source/slang/emission/slang-emit-wgsl.cpp b/source/slang/emission/slang-emit-wgsl.cpp
+index 685ab7e..28bffb0 100644
+--- a/source/slang/emission/slang-emit-wgsl.cpp
++++ b/source/slang/emission/slang-emit-wgsl.cpp
+@@ -338,7 +338,9 @@ void WGSLSourceEmitter::emitSemanticsPrefixImpl(IRInst* inst)
+     {
+         if (auto semanticDecoration = inst->findDecoration<IRSemanticDecoration>())
+         {
+-            m_writer->emit("@location(");
++            m_writer->emit(semanticDecoration->getSemanticName() == toSlice("blend_src")
++                               ? "@location(0) @blend_src("
++                               : "@location(");
+             m_writer->emit(semanticDecoration->getEffectiveSemanticIndex());
+             m_writer->emit(")");
+             return;
+diff --git a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
+index 7b19e91..427645b 100644
+--- a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
++++ b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
+@@ -2937,7 +2937,8 @@ protected:
+     virtual void addFragmentShaderReturnValueDecoration(
+         IRBuilder& builder,
+         IRInst* returnValueStructKey,
+-        UInt targetIndex) const = 0;
++        UInt targetIndex,
++        bool dualSource = false) const = 0;
+ 
+ 
+     virtual IRVarLayout* handleGeometryStageParameterVarLayout(
+@@ -4166,6 +4167,117 @@ protected:
+     }
+ 
+ private:
++    // Both WGSL and Metal expose one array of distances. Keep the shader's vector
++    // type inside the function and convert only at the vertex output boundary.
++    IRStructType* packClipDistances(IRBuilder& builder, IRFunc* func, IRStructType* type)
++    {
++        IRStructField* clip = nullptr;
++        IRIntegerValue count = 0;
++        for (auto field : type->getFields())
++        {
++            auto semantic = field->getKey()->findDecoration<IRSemanticDecoration>();
++            if (!semantic || !semantic->getSemanticName().startsWithCaseInsensitive(
++                                 toSlice("sv_clipdistance")))
++                continue;
++            auto fieldType = field->getFieldType();
++            if (auto vec = as<IRVectorType>(fieldType))
++                count = getIntVal(vec->getElementCount());
++            else if (auto array = as<IRArrayType>(fieldType))
++            {
++                auto length = as<IRIntLit>(array->getElementCount());
++                count = length ? length->getValue() : 0;
++            }
++            else
++                count = 1;
++            if (clip || count < 1 || count > 8 || semantic->getEffectiveSemanticIndex() != 0)
++            {
++                reportUnsupportedSystemAttribute(field, semantic->getSemanticName());
++                return type;
++            }
++            clip = field;
++        }
++        if (!clip)
++            return type;
++
++        builder.setInsertBefore(func);
++        auto output = builder.createStructType();
++        copyNameHintAndDebugDecorations(output, type);
++        Dictionary<IRStructKey*, IRStructKey*> keys;
++        for (auto field : type->getFields())
++        {
++            auto key = builder.createStructKey();
++            IRCloneEnv env;
++            cloneInstDecorationsAndChildren(&env, builder.getModule(), field->getKey(), key);
++            semanticInfoToRemove.add(field);
++            keys.add(field->getKey(), key);
++            auto fieldType = field->getFieldType();
++            if (field == clip)
++                fieldType = builder.getArrayType(
++                    builder.getFloatType(), builder.getIntValue(builder.getIntType(), count));
++            builder.createStructField(output, key, fieldType);
++        }
++        _replaceAllReturnInst(
++            builder,
++            func,
++            output,
++            [&](IRBuilder& b, IRStructType* dstType, IRInst* src)
++            {
++                auto result = b.emitVar(dstType);
++                for (auto field : type->getFields())
++                {
++                    auto dst = b.emitFieldAddress(result, keys[field->getKey()]);
++                    auto value = b.emitFieldExtract(src, field->getKey());
++                    if (field != clip)
++                    {
++                        b.emitStore(dst, value);
++                        continue;
++                    }
++                    for (IRIntegerValue i = 0; i < count; ++i)
++                    {
++                        auto distance = field->getFieldType()->getOp() == kIROp_FloatType
++                                            ? value
++                                            : b.emitElementExtract(value, i);
++                        b.emitStore(b.emitElementAddress(dst, i), distance);
++                    }
++                }
++                return b.emitLoad(result);
++            });
++        fixUpFuncType(func, output);
++        return output;
++    }
++
++    void legalizeBlendSources(IRBuilder& builder, IRStructType* type, IRVarLayout* resultLayout)
++    {
++        auto layout = as<IRStructTypeLayout>(resultLayout->getTypeLayout());
++        if (!layout)
++            return;
++        // vk::index is stored in the space of the VaryingOutput resource.
++        bool dualSource = false;
++        for (auto attr : layout->getFieldLayoutAttrs())
++        {
++            auto output = attr->getLayout()->findOffsetAttr(LayoutResourceKind::VaryingOutput);
++            if (output && output->getSpace() == 1 && output->getOffset() == 0)
++                dualSource = true;
++        }
++        if (!dualSource)
++            return;
++        UInt i = 0;
++        for (auto field : type->getFields())
++        {
++            if (i >= layout->getFieldCount())
++                break;
++            auto output = layout->getFieldLayout(i++)->findOffsetAttr(LayoutResourceKind::VaryingOutput);
++            if (!output || output->getOffset() != 0)
++                continue;
++            auto key = field->getKey();
++            if (auto decor = key->findDecoration<IRTargetSystemValueDecoration>())
++                decor->removeAndDeallocate();
++            if (auto decor = key->findDecoration<IRSemanticDecoration>())
++                decor->removeAndDeallocate();
++            addFragmentShaderReturnValueDecoration(builder, key, output->getSpace(), true);
++        }
++    }
++
+     void wrapReturnValueInStruct(EntryPointInfo entryPoint)
+     {
+         // Wrap return value into a struct if it is not already a struct.
+@@ -4225,11 +4337,16 @@ private:
+                     });
+                 fixUpFuncType(func, flattenedStruct);
+             }
++            auto stage = entryPoint.entryPointDecor->getProfile().getStage();
++            if (stage == Stage::Vertex)
++                flattenedStruct = packClipDistances(builder, func, flattenedStruct);
+             // Ensure non-overlapping semantics
+             fixFieldSemanticsOfFlatStruct(flattenedStruct);
+             ensureStructHasUserSemantic<LayoutResourceKind::VaryingOutput>(
+                 flattenedStruct,
+                 resultLayout);
++            if (stage == Stage::Fragment && resultLayout)
++                legalizeBlendSources(builder, flattenedStruct, resultLayout);
+             return;
+         }
+ 
+@@ -4404,7 +4521,7 @@ protected:
+             }
+         case SystemValueSemanticName::ClipDistance:
+             {
+-                result.isSpecial = true;
++                result.systemValueName = toSlice("clip_distance");
+                 break;
+             }
+         case SystemValueSemanticName::CullDistance:
+@@ -4681,11 +4798,13 @@ protected:
+     void addFragmentShaderReturnValueDecoration(
+         IRBuilder& builder,
+         IRInst* returnValueStructKey,
+-        UInt targetIndex) const SLANG_OVERRIDE
++        UInt targetIndex,
++        bool dualSource) const SLANG_OVERRIDE
+     {
++        auto prefix = dualSource ? "color(0), index(" : "color(";
+         builder.addTargetSystemValueDecoration(
+             returnValueStructKey,
+-            (String("color(") + String(targetIndex) + ")").getUnownedSlice());
++            (String(prefix) + String(targetIndex) + ")").getUnownedSlice());
+     }
+ 
+     IRVarLayout* handleGeometryStageParameterVarLayout(
+@@ -5218,8 +5337,6 @@ protected:
+                 }
+                 else
+                 {
+-                    // A scalar or vector SV_ClipDistance would have to be packed into the
+-                    // array; not supported.
+                     result.isUnsupported = true;
+                 }
+             }
+@@ -5439,10 +5556,14 @@ protected:
+     void addFragmentShaderReturnValueDecoration(
+         IRBuilder& builder,
+         IRInst* returnValueStructKey,
+-        UInt targetIndex) const SLANG_OVERRIDE
++        UInt targetIndex,
++        bool dualSource) const SLANG_OVERRIDE
+     {
++        if (dualSource)
++            builder.addRequireWGSLExtensionDecoration(
++                returnValueStructKey, toSlice("dual_source_blending"));
+         IRInst* operands[] = {
+-            builder.getStringValue(userSemanticName),
++            builder.getStringValue(dualSource ? toSlice("blend_src") : userSemanticName),
+             builder.getIntValue(builder.getIntType(), IRIntegerValue(targetIndex))};
+         builder.addDecoration(
+             returnValueStructKey,
+@@ -5519,10 +5640,10 @@ static void retargetEntryPointParamDecorations(IRFunc* oldFunc, IRFunc* newFunc)
+ // vertex — a fragment that already returns its outputs by value (e.g. `FragOut { float4 :
+ // SV_Target; float : SV_Depth; }`) is handled correctly downstream, and re-wrapping it here would
+ // strip the field semantics. So the struct-return trigger is gated on the vertex stage.
+-void legalizeShaderOutputParamsForMetal(
++static void legalizeShaderOutputParams(
+     DiagnosticSink* sink,
+     EntryPointInfo& entryPoint,
+-    Stage stage)
++    bool wrapStructReturn)
+ {
+     const auto oldFunc = entryPoint.entryPointFunc;
+ 
+@@ -5534,7 +5655,7 @@ void legalizeShaderOutputParamsForMetal(
+ 
+     auto returnType = oldFunc->getResultType();
+     const bool hasStructReturn = as<IRStructType>(returnType) != nullptr;
+-    const bool triggerOnStructReturn = hasStructReturn && stage == Stage::Vertex;
++    const bool triggerOnStructReturn = hasStructReturn && wrapStructReturn;
+     if (!triggerOnStructReturn && !hasOutParameters)
+         return;
+ 
+@@ -5578,13 +5699,13 @@ void legalizeEntryPointVaryingParamsForMetal(
+         // issue #11969, where a fragment `out float4 : SV_Target` reached Metal emit as a pointer
+         // and hit an unmapped address space). The function itself decides, per stage, whether a
+         // by-value struct return also triggers the lowering (vertex only) — see
+-        // legalizeShaderOutputParamsForMetal.
++        // legalizeShaderOutputParams.
+         const auto stage = e.entryPointDecor->getProfile().getStage();
+         switch (stage)
+         {
+         case Stage::Vertex:
+         case Stage::Fragment:
+-            legalizeShaderOutputParamsForMetal(sink, e, stage);
++            legalizeShaderOutputParams(sink, e, stage == Stage::Vertex);
+             break;
+         default:
+             break;
+@@ -5599,6 +5720,11 @@ void legalizeEntryPointVaryingParamsForWGSL(
+     DiagnosticSink* sink,
+     List<EntryPointInfo>& entryPoints)
+ {
++    for (auto& e : entryPoints)
++    {
++        if (e.entryPointDecor->getProfile().getStage() == Stage::Vertex)
++            legalizeShaderOutputParams(sink, e, false);
++    }
+     LegalizeWGSLEntryPointContext context(module, sink);
+     context.legalizeEntryPoints(entryPoints);
+ }

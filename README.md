@@ -366,8 +366,9 @@ on Windows). Set `REDSLANG_DXC_DIR` to the output directory for Cargo.
 
 To update DXC, change the tag and commit in `scripts/build-dxc.sh`, refresh `licenses/dxc`
 from the same sources and run the workflow with `publish` enabled. It creates a new
-`dxc-<tag>` release after verification. Copy its tag and `SHA256SUMS` into `DXC_RELEASE`
-and `DXC` in `crates/redslang/build.rs`.
+`dxc-<tag>` release after verification. In `crates/redslang/build.rs`, set `DXC_RELEASE` to the
+upstream tag without the `dxc-` prefix (for example, `v1.9.2609` for `dxc-v1.9.2609`). Copy
+each host's digest from the release's `SHA256SUMS` into `DXC`.
 
 ## License
 

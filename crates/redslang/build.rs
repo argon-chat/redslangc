@@ -241,13 +241,21 @@ fn dxcompiler() -> Result<Option<PathBuf>, String> {
     let Some(&(_, sha256)) = DXC.iter().find(|d| d.0 == target) else {
         return Ok(None);
     };
+    let version = DXC_RELEASE
+        .strip_prefix('v')
+        .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        .ok_or_else(|| {
+            format!(
+                "invalid DXC_RELEASE `{DXC_RELEASE}`. Use the upstream tag (for example, \
+                 `v1.9.2609`) without the `dxc-` prefix."
+            )
+        })?;
     let dir = cache_root().join(format!("dxc-{DXC_RELEASE}-{target}-{}", &sha256[..12]));
     let library = dir.join(dxc_library_name());
     if dir.join(".complete").is_file() {
         return check_library(library);
     }
 
-    let version = DXC_RELEASE.trim_start_matches('v');
     let archive = format!("dxc-{version}-{target}.tar.gz");
     let url = format!(
         "https://github.com/argon-chat/redslangc/releases/download/dxc-{DXC_RELEASE}/{archive}"

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 (2026-12-17)
+
+- Regenerate checked-in DXIL when upgrading. The compiler identifier and shader hash change
+  in every DXIL blob, even with unchanged shader source.
+- All release archives include `dxcompiler` built from DirectXShaderCompiler v1.9.2609 source
+  with its built-in validator and source license notices. Microsoft's prebuilt binaries and
+  `LICENSE-MS.txt` have been removed.
+- DXIL is available on Linux arm64 and macOS arm64. On Linux x86_64 the DXIL glibc requirement
+  drops from 2.38 to 2.35, matching Linux arm64.
+- Intel macOS is no longer supported. Windows arm64 source builds no longer download DXC.
+  Supply a local `dxcompiler.dll` or set `REDSLANG_DXC_DIR=none` to skip DXC.
+
 ## 0.5.0 (2026-12-09)
 
 - `--declarations` (`declarations` in a request) adds what every loaded module declares: each

@@ -3,6 +3,7 @@
 import base64
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -45,6 +46,11 @@ cases = {
             ],
         },
     },
+    "transcendentals": {
+        "capabilities": ["FLOAT64"],
+        "layout": {"bindGroupLayouts": [group(compute_buffer(0, "storage"))]},
+        "text": True,
+    },
     "storage": {
         "layout": {"bindGroupLayouts": [
             group(binding(0, 4, storageTexture={"access": "write-only"}),
@@ -73,7 +79,11 @@ def compile_dxil(exe, name, options):
         for i, blob in enumerate(entry["dxil"]):
             key = f"{name}-{entry['name']}-{i}.dxil"
             code = base64.b64decode(blob["code"], validate=True)
-            if code[:4] != b"DXBC" or not any(code[4:20]):
+            if name == "transcendentals":
+                for op in ("sin", "cos", "tan", "asin", "acos", "exp2", "log2"):
+                    if len(re.findall(rf"\b{op}\(", blob["hlsl"])) != 2:
+                        raise SystemExit(f"{key}: {op} must reach DXC in both expressions")
+            if len(code) < 20 or code[:4] != b"DXBC" or code[4:20] in (bytes(16), b"\x02" * 16):
                 raise SystemExit(f"{key}: missing signed DXIL container")
             blobs[key] = code
     print(name, output["targets"]["dxil"]["dxc"], *blobs)

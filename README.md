@@ -150,7 +150,7 @@ kebab-case. Unknown keys are errors.
 | `layout` | the pipeline layout: WebGPU's `GPUPipelineLayoutDescriptor` with the bind group layout descriptors in place (`null` for an empty group), plus wgpu's `immediateSize`, `count`, `externalTexture` and `accelerationStructure`. Fields the blobs do not depend on (`label`, `minBindingSize`, `sampleType`, `viewDimension`, `multisampled`, `format`, the sampler `type`) are accepted and ignored |
 | `backends` | any of `spirv`, `dxil`, `metallib`; all by default |
 | `entry-points` | entry points to build; all by default |
-| `capabilities` | naga validator capabilities by name (`"SHADER_FLOAT64"`), added to naga's defaults |
+| `capabilities` | naga validator capabilities by name (`"FLOAT64"`), added to naga's defaults |
 | `subgroups` | `true` blanks `enable subgroups;` and grants `SUBGROUP` (add `SUBGROUP_BARRIER` to `capabilities` for barriers); without it the directive is a parse error, as in naga. SPIR-V is then 1.3, which every Vulkan device wgpu offers subgroups on accepts |
 | `vertex` | per vertex entry point: `fragments` and `fragment-inputs` (location sets) it is paired with, `depth-only` for a pipeline without a fragment stage, and `metal`, a list of `{"buffers": [GPUVertexBufferLayout or null], "points"}` |
 | `text` | also return the HLSL and MSL each blob was built from, for debugging |
@@ -289,9 +289,8 @@ the SHA-256-checked [DXC prebuilt](#dxc) for the four release platforms. A netwo
 warns and leaves DXIL unavailable unless you supply the library. Set `REDSLANG_DXC_DIR` at
 build time to a directory holding `dxcompiler.dll`, `libdxcompiler.so` or `libdxcompiler.dylib`,
 or set it to `none` to skip DXC. DXC validates and signs DXIL itself without `dxil.dll`.
-Intel macOS has no redslangc release or DXC prebuilt. To build there, supply your own
-`libdxcompiler.dylib` with `REDSLANG_DXC_DIR` or use `REDSLANG_DXC_DIR=none` for a build without
-bundled DXC. Metallib needs macOS with Xcode's `metal` tool.
+Windows arm64 has no DXC prebuilt. To build there, provide a local Slang build and either
+supply `dxcompiler.dll` yourself or skip DXC. Metallib needs macOS with Xcode's `metal` tool.
 
 ## Targets and platforms
 
@@ -302,8 +301,8 @@ metallib come from [backend code](#backend-code) instead.
 
 Prebuilt Slang libraries exist for `x86_64-pc-windows-msvc` (both the static and the dynamic C
 runtime, picked by `+crt-static`), `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`
-(Ubuntu 22.04, glibc 2.35 or newer), `aarch64-apple-darwin` and `x86_64-apple-darwin` (macOS 11
-or newer). For anything else, build Slang yourself as described below.
+(Ubuntu 22.04, glibc 2.35 or newer), and `aarch64-apple-darwin` (macOS 11 or newer). For anything
+else, build Slang yourself as described below.
 
 ## Slang
 
@@ -359,6 +358,8 @@ and its submodules. This keeps DXC's allocator and LLVM initialization and shutd
 the library. DXC's fixed version header names the redslang build and the pinned commit in
 `llvm.ident`. Changing this string changes the DXIL and its hashes. The workflow runs the
 codegen tests and compares the DXIL bytes from two runs of the packaged CLI and across all four hosts.
+DXC uses the host math library to fold transcendental constants, so other inputs or runtime
+versions can still produce different bytes.
 
 For a local build, run `scripts/build-dxc.sh /tmp/dxc-work /tmp/dxc-out` with a fresh work
 directory, git, Python 3, CMake, Ninja and a C++17 compiler (a Visual Studio developer shell

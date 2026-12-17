@@ -241,9 +241,9 @@ impl Dxc {
                  or run redslangc on a supported host"
             )),
             None => Err(format!(
-                "{LIBRARY} not found (looked for {}). Copy it beside the program from the \
-                 redslangc release for this platform (https://github.com/argon-chat/redslangc/releases), \
-                 or set {DXC_VARIABLE} to its path",
+                "{LIBRARY} not found (looked for {}). Build dxcompiler with scripts/build-dxc.sh \
+                 from https://github.com/argon-chat/redslangc and set {DXC_VARIABLE} to its path, \
+                 or use a redslangc release on a supported host",
                 paths
                     .iter()
                     .map(|p| p.display().to_string())
@@ -257,7 +257,20 @@ impl Dxc {
     pub fn load_from(path: &Path) -> Result<Dxc, String> {
         let path = library_path(path);
         let fail = |what: &str| format!("{}: {what}", path.display());
-        let library = open(&path).map_err(|e| fail(&e.to_string()))?;
+        let library = open(&path).map_err(|e| {
+            let error = fail(&e.to_string());
+            if cfg!(target_os = "linux")
+                && ["GLIBC_", "GLIBCXX_", "CXXABI_"]
+                    .iter()
+                    .any(|v| error.contains(v))
+            {
+                return format!(
+                    "{error}. This library requires a newer glibc or libstdc++. Upgrade the \
+                     system runtime or set {DXC_VARIABLE} to a locally built {LIBRARY}"
+                );
+            }
+            error
+        })?;
         // SAFETY: `DxcCreateInstance` has this signature in every DXC release.
         let create = unsafe { library.get::<CreateInstance>(b"DxcCreateInstance\0") }
             .map_err(|e| fail(&e.to_string()))?;

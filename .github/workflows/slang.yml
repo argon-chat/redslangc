@@ -46,9 +46,6 @@ jobs:
           - os: macos-15
             key: aarch64-apple-darwin
             crt: mt
-          - os: macos-15-intel
-            key: x86_64-apple-darwin
-            crt: mt
     env:
       SELECTED: ${{ inputs.only == '' || contains(format(',{0},', inputs.only), format(',{0},', matrix.key)) }}
     steps:

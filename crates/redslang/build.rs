@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 const DXC_RELEASE: &str = "v1.9.2609";
+const _: () = assert!(
+    matches!(DXC_RELEASE.as_bytes(), [b'v', b'0'..=b'9', ..]),
+    "DXC_RELEASE must be the upstream tag (e.g. v1.9.2609) without the dxc- prefix"
+);
 const DXC: &[(&str, &str)] = &[
     (
         "x86_64-pc-windows-msvc",
@@ -57,10 +61,6 @@ const PREBUILT: &[(&str, &str)] = &[
     (
         "aarch64-apple-darwin",
         "4b47eefde7ac3e6152907eb3ff0843fd0b15ff8c9f5901e2a5150cb481adadd1",
-    ),
-    (
-        "x86_64-apple-darwin",
-        "7702e795d020f20ef0d405554e03810c88fd68a2d8f63469ef07b3f8bade0ed2",
     ),
 ];
 
@@ -157,6 +157,13 @@ fn prebuilt_key() -> Result<String, String> {
 
 fn prebuilt() -> Result<PathBuf, String> {
     let key = prebuilt_key()?;
+    if key == "x86_64-apple-darwin" {
+        return Err(
+            "Intel macOS is unsupported and has no Slang or DXC prebuilt. \
+             Use macOS arm64 or another supported host."
+                .into(),
+        );
+    }
     let Some((_, sha256)) = PREBUILT
         .iter()
         .find(|(k, sha256)| *k == key && !sha256.is_empty())
@@ -231,31 +238,21 @@ fn dxcompiler() -> Result<Option<PathBuf>, String> {
         return Ok(Some(library));
     }
     let target = env::var("TARGET").map_err(|e| e.to_string())?;
-    if target == "x86_64-apple-darwin" {
-        return Err(
-            "no DXC prebuilt for Intel macOS. Set REDSLANG_DXC_DIR to a directory containing \
-             your own libdxcompiler.dylib, or use REDSLANG_DXC_DIR=none to build without DXC."
-                .into(),
-        );
-    }
     let Some(&(_, sha256)) = DXC.iter().find(|d| d.0 == target) else {
+        println!(
+            "cargo:warning=redslang: no DXC prebuilt for {target}. Build dxcompiler with \
+             scripts/build-dxc.sh from https://github.com/argon-chat/redslangc and set \
+             REDSLANG_DXC_DIR to the output directory, or set REDSLANG_DXC_DIR=none to skip DXC."
+        );
         return Ok(None);
     };
-    let version = DXC_RELEASE
-        .strip_prefix('v')
-        .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
-        .ok_or_else(|| {
-            format!(
-                "invalid DXC_RELEASE `{DXC_RELEASE}`. Use the upstream tag (for example, \
-                 `v1.9.2609`) without the `dxc-` prefix."
-            )
-        })?;
     let dir = cache_root().join(format!("dxc-{DXC_RELEASE}-{target}-{}", &sha256[..12]));
     let library = dir.join(dxc_library_name());
     if dir.join(".complete").is_file() {
         return check_library(library);
     }
 
+    let version = &DXC_RELEASE[1..];
     let archive = format!("dxc-{version}-{target}.tar.gz");
     let url = format!(
         "https://github.com/argon-chat/redslangc/releases/download/dxc-{DXC_RELEASE}/{archive}"

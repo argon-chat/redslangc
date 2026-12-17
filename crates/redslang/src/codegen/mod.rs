@@ -458,7 +458,7 @@ impl Backend {
 /// How the WGSL is parsed and validated.
 #[derive(Clone, Debug, Default)]
 pub struct ParseOptions {
-    /// naga validator capabilities by name (`SHADER_FLOAT64`), on top of naga's defaults.
+    /// naga validator capabilities by name (`FLOAT64`), on top of naga's defaults.
     pub capabilities: Vec<String>,
     /// Blank `subgroups` out of `enable` directives before naga sees them, as a host does on a
     /// device with subgroups, and grant the `SUBGROUP` capability.

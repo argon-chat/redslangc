@@ -46,6 +46,16 @@ fn assert_contains(code: &str, parts: &[&str]) {
     }
 }
 
+fn assert_binding(code: &str, keyword: &str, ty: &str) {
+    let prefix = format!("{keyword} ");
+    let annotation = format!(" : {ty} = ");
+    assert!(
+        code.lines()
+            .any(|line| line.trim_start().starts_with(&prefix) && line.contains(&annotation)),
+        "no `{keyword}` binding of type `{ty}` in\n{code}"
+    );
+}
+
 #[test]
 fn immutable_locals_use_let_but_inout_arguments_stay_addressable() {
     let source = r#"
@@ -62,7 +72,9 @@ fn immutable_locals_use_let_but_inout_arguments_stay_addressable() {
     "#;
     let code = wgsl(Request::new("inout.slang", source));
     validate(&code, &[], Caps::empty());
-    assert_contains(&code, &["let ", "var ", "&("]);
+    assert_binding(&code, "let", "f32");
+    assert_binding(&code, "var", "f32");
+    assert_contains(&code, &["&("]);
 }
 
 #[test]
@@ -80,7 +92,9 @@ fn swizzle_and_index_writes_keep_a_mutable_vector() {
     "#;
     let code = wgsl(Request::new("update.slang", source));
     validate(&code, &[], Caps::empty());
-    assert_contains(&code, &["let ", "var ", "loop"]);
+    assert_binding(&code, "let", "vec4<f32>");
+    assert_binding(&code, "var", "vec4<f32>");
+    assert_contains(&code, &["loop"]);
 }
 
 #[test]

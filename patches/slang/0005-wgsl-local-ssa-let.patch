@@ -1,0 +1,147 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 5/5] Use WGSL let for immutable function-local values
+
+An initialized scalar or vector result can be a WGSL let when the emitter
+never writes it again and no use needs its address. This avoids creating
+function variables and load/store pairs when Naga translates WGSL to SPIR-V.
+
+Only the ordinary instruction path opts in. Keep mutable variables, delayed
+initializers and multi-statement updates on their existing paths. Exclude
+call arguments because a target intrinsic may take the argument's address.
+
+Applied to Slang v2026.23.1 after patch 4.
+
+diff --git a/source/slang/emission/slang-emit-c-like.cpp b/source/slang/emission/slang-emit-c-like.cpp
+--- a/source/slang/emission/slang-emit-c-like.cpp
++++ b/source/slang/emission/slang-emit-c-like.cpp
+@@ -2168,7 +2168,7 @@
+     }
+ }
+
+-void CLikeSourceEmitter::emitInstResultDecl(IRInst* inst)
++void CLikeSourceEmitter::emitInstResultDecl(IRInst* inst, bool allowImmutable)
+ {
+     auto type = inst->getDataType();
+     if (!type)
+@@ -2205,7 +2205,7 @@
+         }
+     }
+
+-    emitVarKeyword(type, inst);
++    emitVarKeyword(type, inst, allowImmutable);
+
+     emitType(type, getName(inst));
+     m_writer->emit(" = ");
+@@ -3376,7 +3376,8 @@
+     switch (inst->getOp())
+     {
+     default:
+-        emitInstResultDecl(inst);
++        // Other instruction paths may write to the result after initialization.
++        emitInstResultDecl(inst, true);
+         emitInstExpr(inst, getInfo(EmitOp::General));
+         m_writer->emit(";\n");
+         break;
+@@ -4953,7 +4954,12 @@
+     emitParameterGroupImpl(varDecl, type);
+ }
+
+-void CLikeSourceEmitter::emitVarKeywordImpl(IRType* /* type */, IRInst* /* varDecl */) {}
++void CLikeSourceEmitter::emitVarKeywordImpl(
++    IRType* /* type */,
++    IRInst* /* varDecl */,
++    bool /* allowImmutable */)
++{
++}
+
+ void CLikeSourceEmitter::emitVar(IRVar* varDecl)
+ {
+diff --git a/source/slang/emission/slang-emit-c-like.h b/source/slang/emission/slang-emit-c-like.h
+--- a/source/slang/emission/slang-emit-c-like.h
++++ b/source/slang/emission/slang-emit-c-like.h
+@@ -378,7 +378,7 @@
+     void emitRateQualifiers(IRInst* value);
+     void emitRateQualifiersAndAddressSpace(IRInst* value);
+
+-    void emitInstResultDecl(IRInst* inst);
++    void emitInstResultDecl(IRInst* inst, bool allowImmutable = false);
+
+     template<typename T>
+     IRTargetSpecificDecoration* findBestTargetDecoration(IRInst* inst);
+@@ -626,8 +626,11 @@
+     {
+         emitSimpleTypeAndDeclaratorImpl(type, declarator);
+     };
+-    virtual void emitVarKeywordImpl(IRType* type, IRInst* varDecl);
+-    void emitVarKeyword(IRType* type, IRInst* varDecl) { emitVarKeywordImpl(type, varDecl); }
++    virtual void emitVarKeywordImpl(IRType* type, IRInst* varDecl, bool allowImmutable);
++    void emitVarKeyword(IRType* type, IRInst* varDecl, bool allowImmutable = false)
++    {
++        emitVarKeywordImpl(type, varDecl, allowImmutable);
++    }
+
+     virtual void beforeComputeEmitActions(IRModule* module) { SLANG_UNUSED(module); };
+
+diff --git a/source/slang/emission/slang-emit-wgsl.cpp b/source/slang/emission/slang-emit-wgsl.cpp
+--- a/source/slang/emission/slang-emit-wgsl.cpp
++++ b/source/slang/emission/slang-emit-wgsl.cpp
+@@ -860,7 +860,36 @@
+         .location = varDecl->sourceLoc});
+ }
+
+-void WGSLSourceEmitter::emitVarKeywordImpl(IRType* type, IRInst* varDecl)
++static bool canEmitLet(IRType* type, IRInst* inst)
++{
++    auto block = as<IRBlock>(inst->getParent());
++    if (!block || !as<IRFunc>(block->getParent()) || inst->getRate() || as<IRUndefined>(inst))
++        return false;
++
++    if (auto vectorType = as<IRVectorType>(type))
++        type = vectorType->getElementType();
++    switch (type->getOp())
++    {
++    case kIROp_BoolType:
++    case kIROp_IntType:
++    case kIROp_UIntType:
++    case kIROp_FloatType:
++    case kIROp_HalfType:
++        break;
++    default:
++        return false;
++    }
++
++    // Target intrinsics can take an argument's address in their expansion.
++    for (auto use = inst->firstUse; use; use = use->nextUse)
++    {
++        if (as<IRCall>(use->getUser()) || doesUserResultTransferStorageAccessFromUse(use))
++            return false;
++    }
++    return true;
++}
++
++void WGSLSourceEmitter::emitVarKeywordImpl(IRType* type, IRInst* varDecl, bool allowImmutable)
+ {
+     switch (varDecl->getOp())
+     {
+@@ -887,6 +916,8 @@
+         // limit on private variables that some implementations (e.g. WebKit) enforce.
+         if (isStaticConst(varDecl))
+             m_writer->emit("const");
++        else if (allowImmutable && canEmitLet(type, varDecl))
++            m_writer->emit("let");
+         else
+             m_writer->emit("var");
+         break;
+diff --git a/source/slang/emission/slang-emit-wgsl.h b/source/slang/emission/slang-emit-wgsl.h
+--- a/source/slang/emission/slang-emit-wgsl.h
++++ b/source/slang/emission/slang-emit-wgsl.h
+@@ -44,7 +44,8 @@
+
+     virtual void emitSimpleTypeAndDeclaratorImpl(IRType* type, DeclaratorInfo* declarator)
+         SLANG_OVERRIDE;
+-    virtual void emitVarKeywordImpl(IRType* type, IRInst* varDecl) SLANG_OVERRIDE;
++    virtual void emitVarKeywordImpl(IRType* type, IRInst* varDecl, bool allowImmutable)
++        SLANG_OVERRIDE;
+     virtual void emitDeclaratorImpl(DeclaratorInfo* declarator) SLANG_OVERRIDE;
+     virtual void emitOperandImpl(IRInst* operand, EmitOpInfo const& outerPrec) SLANG_OVERRIDE;
+     virtual void emitStructDeclarationSeparatorImpl() SLANG_OVERRIDE;

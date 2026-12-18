@@ -1,6 +1,4 @@
-//! WGSL for what naga (wgpu's shader front end) accepts beyond standard WGSL. Slang writes the
-//! `enable` directives itself, so each output must carry exactly the directives its features
-//! need and validate with no more than the matching capabilities.
+//! Validate the emitted WGSL with only the Naga capabilities each shader needs.
 
 use naga::valid::{Capabilities as Caps, ValidationFlags, Validator};
 use redslang::{Compiler, Error, Request, Target};
@@ -46,6 +44,78 @@ fn assert_contains(code: &str, parts: &[&str]) {
     for part in parts {
         assert!(code.contains(part), "no `{part}` in\n{code}");
     }
+}
+
+fn assert_binding(code: &str, keyword: &str, ty: &str) {
+    let prefix = format!("{keyword} ");
+    let annotation = format!(" : {ty} = ");
+    assert!(
+        code.lines()
+            .any(|line| line.trim_start().starts_with(&prefix) && line.contains(&annotation)),
+        "no `{keyword}` binding of type `{ty}` in\n{code}"
+    );
+}
+
+#[test]
+fn immutable_locals_use_let_but_inout_arguments_stay_addressable() {
+    let source = r#"
+        void bump(inout float x, float delta) { x += delta; }
+        [shader("fragment")]
+        float4 main(float4 c : TEXCOORD0) : SV_Target0 {
+            float a = c.x * c.y;
+            float2 pair = float2(a + c.z, a - c.w);
+            float v = pair.x;
+            bump(v, c.x);
+            bump(v, c.w);
+            return float4(pair.y, v, pair.x, a);
+        }
+    "#;
+    let code = wgsl(Request::new("inout.slang", source));
+    validate(&code, &[], Caps::empty());
+    assert_binding(&code, "let", "f32");
+    assert_binding(&code, "var", "f32");
+    assert_contains(&code, &["&("]);
+}
+
+#[test]
+fn swizzle_and_index_writes_keep_a_mutable_vector() {
+    let source = r#"
+        [shader("fragment")]
+        float4 main(float4 c : TEXCOORD0) : SV_Target0 {
+            float4 v = c * c;
+            v.zx = v.yy + c.w;
+            uint i = uint(abs(c.x)) % 4;
+            v[i] = v.y + c.x;
+            for (uint j = 0; j < i; ++j) v[j] += v.w;
+            return v;
+        }
+    "#;
+    let code = wgsl(Request::new("update.slang", source));
+    validate(&code, &[], Caps::empty());
+    assert_binding(&code, "let", "vec4<f32>");
+    assert_binding(&code, "var", "vec4<f32>");
+    assert_contains(&code, &["loop"]);
+}
+
+#[test]
+fn a_value_initialized_in_separate_branches_remains_mutable() {
+    let source = r#"
+        [shader("fragment")]
+        float4 main(float4 c : TEXCOORD0) : SV_Target0 {
+            float2 v;
+            if (c.x > 0) v = c.xy;
+            else v = c.zw;
+            float x = dot(v, v);
+            return float4(v * x, x + c.x, x * c.y);
+        }
+    "#;
+    let code = wgsl(Request::new("branches.slang", source));
+    validate(&code, &[], Caps::empty());
+    assert!(
+        code.lines()
+            .any(|line| line.trim_start().starts_with("var ") && line.ends_with(" : vec2<f32>;")),
+        "{code}"
+    );
 }
 
 #[test]

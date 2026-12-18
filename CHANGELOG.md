@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-18)
 
 - The `glsl` target takes a GLSL level as its profile: `glsl:es300` for WebGL 2 and OpenGL ES
   3.0, and `glsl:330`, `400`, `410`, `420`, `430`, `440`, `450` and `460` for desktop OpenGL.
@@ -12,6 +12,8 @@
   `GlslLevel`.
 - Every unknown `glsl` profile is rejected, including Slang names such as `glsl_330` that were
   accepted and ignored before. `glsl:es100` (WebGL 1) is not supported.
+- `redslangc.exe` and `dxcompiler.dll` in the Windows archive are Authenticode-signed, with a
+  build provenance attestation.
 
 ## 0.7.1 (2026-12-18)
 

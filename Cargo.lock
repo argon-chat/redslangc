@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "redslang"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "cc",
  "flate2",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "redslangc"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "clap",
  "redslang",

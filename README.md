@@ -319,14 +319,17 @@ Plain `glsl` is Slang's own Vulkan GLSL, with separate textures and samplers and
 The other levels compile Slang's SPIR-V with [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross):
 
 - Each texture is combined with the sampler it is used with into one `sampler2D`, named
-  `<texture>_<sampler>`. A texture read without a sampler keeps its own name.
+  `<texture>_<sampler>`. When either name contains an underscore, the length of the sampler
+  name is appended (`shadow_map_clamp_5`), so a pair has the same name in every stage and two
+  pairs never share one. A texture read without a sampler keeps its own name, with `_0`
+  appended if the name contains an underscore.
 - No `layout(binding)` or `layout(set)`. Uniform blocks and samplers are bound by name, and
   varyings are named `_vary<location>` so the vertex and fragment shaders match by name.
 - GLSL ES 3.00 gets `precision highp` defaults, `in`/`out` and `layout(location)` on vertex
   inputs and fragment outputs. WebGL's reserved `webgl_` and `_webgl_` prefixes are renamed,
   and names longer than WebGL's limit are shortened.
-- `SV_VertexID` and `SV_InstanceID` read the uniforms `SPIRV_Cross_BaseVertex` and
-  `SPIRV_Cross_BaseInstance` below GLSL 4.60. Both default to zero.
+- Below GLSL 4.60, `SV_VertexID` subtracts the uniform `SPIRV_Cross_BaseVertex`, which is zero
+  unless the application sets it. `SV_InstanceID` is `gl_InstanceID` at every level.
 - One entry point per compile. Use `--entry` when the module has several.
 
 A feature the level lacks is a compile error naming the feature and the level that has it, for

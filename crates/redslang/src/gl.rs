@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use spirv_cross2::compile::CompilableTarget;
 use spirv_cross2::compile::glsl::GlslVersion;
-use spirv_cross2::handle::{Handle, VariableId};
+use spirv_cross2::handle::{Handle, TypeId, VariableId};
 use spirv_cross2::reflect::{ImageClass, Resource, TypeInner};
 use spirv_cross2::spirv::{Decoration, Dim, ExecutionModel};
 use spirv_cross2::{Compiler, Module, SpirvCrossError, targets};
@@ -111,7 +111,7 @@ pub(crate) fn cross_compile(
     let mut blocks = Vec::new();
     for r in &resources.uniform_buffers {
         let binding = binding_of(&compiler, r.id).map_err(fail)?;
-        blocks.push((r.id, binding, members_of(&compiler, r).map_err(fail)?));
+        blocks.push((r.id, binding, r.base_type_id));
     }
     let mut plain = Vec::new();
     for r in resources
@@ -119,7 +119,7 @@ pub(crate) fn cross_compile(
         .iter()
         .chain(&resources.gl_plain_uniforms)
     {
-        plain.push((r.id, members_of(&compiler, r).map_err(fail)?));
+        plain.push((r.id, r.base_type_id));
     }
     let mut storage = Vec::new();
     for r in &resources.storage_buffers {
@@ -149,7 +149,7 @@ pub(crate) fn cross_compile(
     compiler
         .build_combined_image_samplers(proof)
         .map_err(fail)?;
-    let mut taken: Vec<String> = resources
+    let declared: Vec<String> = resources
         .sampled_images
         .iter()
         .map(|r| variable_name(&compiler, r))
@@ -158,13 +158,17 @@ pub(crate) fn cross_compile(
     for c in compiler.combined_image_samplers().map_err(fail)? {
         let texture = textures.iter().find(|t| t.id == c.image_id);
         let sampler = textures.iter().find(|t| t.id == c.sampler_id);
-        let base = match (texture, sampler) {
-            (Some(t), Some(s)) => format!("{}_{}", t.name, s.name),
-            (Some(t), None) => t.name.clone(),
-            _ => "combined".to_owned(),
-        };
-        let name = unique(&mut taken, base);
-        compiler.set_name(c.combined_id, &*name).map_err(fail)?;
+        if let Some(t) = texture {
+            let name = combined_name(&t.name, sampler.map(|s| s.name.as_str()));
+            if declared.contains(&name) {
+                return Err(format!(
+                    "{level}: texture `{}` combined with its sampler is named `{name}`, which \
+                     another sampler already has; rename one of them",
+                    t.name
+                ));
+            }
+            compiler.set_name(c.combined_id, &*name).map_err(fail)?;
+        }
         samplers.push((c.combined_id, texture.cloned(), sampler.cloned()));
     }
     for r in &resources.sampled_images {
@@ -216,7 +220,8 @@ pub(crate) fn cross_compile(
     };
     options.vulkan_semantics = false;
     options.enable_420pack_extension = false;
-    options.support_nonzero_base_instance = false;
+    // At 4.60 Slang's `gl_BaseInstance` stays, so the instance index must include it too.
+    options.support_nonzero_base_instance = level == GlslLevel::Desktop(460);
     // GLSL ES 3.00 guarantees highp in fragment shaders.
     options.es_default_float_precision_highp = true;
     options.es_default_int_precision_highp = true;
@@ -244,21 +249,22 @@ pub(crate) fn cross_compile(
     out.key("stage").string(stage);
     out.key("entryPoint").string(entry);
     out.key("uniformBlocks").begin_array();
-    for (id, binding, members) in &blocks {
+    for (id, binding, ty) in &blocks {
         out.begin_object();
         out.key("name").string(&block_name(*id)?);
         out.key("instance").string(&name_of(*id)?);
         out.binding(*binding);
-        out.members(members);
+        out.members(&members_of(&artifact, *ty).map_err(fail)?);
         out.end_object();
     }
     out.end_array();
     out.key("uniforms").begin_array();
-    for (id, members) in &plain {
+    for (id, ty) in &plain {
         out.begin_object();
         out.key("name").string(&name_of(*id)?);
+        let members = members_of(&artifact, *ty).map_err(fail)?;
         if !members.is_empty() {
-            out.members(members);
+            out.members(&members);
         }
         out.end_object();
     }
@@ -468,15 +474,19 @@ fn variable_name(compiler: &Glsl, r: &Resource) -> String {
         .unwrap_or_else(|| r.name.to_string())
 }
 
-fn unique(taken: &mut Vec<String>, base: String) -> String {
-    let mut name = base.clone();
-    let mut n = 1;
-    while taken.contains(&name) {
-        name = format!("{base}_{n}");
-        n += 1;
+/// The same texture and sampler get the same name in every stage, and different pairs never share
+/// one: `<texture>_<sampler>` when neither name has an underscore, else the sampler name's length
+/// follows (`shadow_map_clamp_5`). A texture read without a sampler keeps its name, followed by
+/// `_0` when it has an underscore.
+fn combined_name(texture: &str, sampler: Option<&str>) -> String {
+    match sampler {
+        Some(s) if texture.contains('_') || s.contains('_') => {
+            format!("{texture}_{s}_{}", s.len())
+        }
+        Some(s) => format!("{texture}_{s}"),
+        None if texture.contains('_') => format!("{texture}_0"),
+        None => texture.to_owned(),
     }
-    taken.push(name.clone());
-    name
 }
 
 fn binding_of(compiler: &Glsl, id: Handle<VariableId>) -> Result<Binding, SpirvCrossError> {
@@ -489,8 +499,8 @@ fn binding_of(compiler: &Glsl, id: Handle<VariableId>) -> Result<Binding, SpirvC
     })
 }
 
-fn members_of(compiler: &Glsl, r: &Resource) -> Result<Vec<(String, u32)>, SpirvCrossError> {
-    let TypeInner::Struct(s) = compiler.type_description(r.base_type_id)?.inner else {
+fn members_of(compiler: &Glsl, ty: Handle<TypeId>) -> Result<Vec<(String, u32)>, SpirvCrossError> {
+    let TypeInner::Struct(s) = compiler.type_description(ty)?.inner else {
         return Ok(Vec::new());
     };
     Ok(s.members
@@ -510,6 +520,7 @@ const OP_NAME: u32 = 5;
 const OP_MEMBER_NAME: u32 = 6;
 const OP_CAPABILITY: u32 = 17;
 const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT: u32 = 43;
 const OP_VARIABLE: u32 = 59;
 const OP_DECORATE: u32 = 71;
 const DECORATION_BUILTIN: u32 = 11;
@@ -517,6 +528,7 @@ const BUILTIN_BASE_VERTEX: u32 = 4424;
 const BUILTIN_BASE_INSTANCE: u32 = 4425;
 const CAPABILITY_DRAW_PARAMETERS: u32 = 4427;
 const STORAGE_UNIFORM_CONSTANT: u32 = 0;
+const STORAGE_PRIVATE: u32 = 6;
 
 /// A SPIR-V module as its header and instructions.
 struct Spirv {
@@ -602,16 +614,19 @@ fn webgl_name(name: &str, max: usize) -> Option<String> {
     (fixed != name).then_some(fixed)
 }
 
-/// OpenGL before 4.60 and GLSL ES have no `gl_BaseVertex` or `gl_BaseInstance`, which Slang reads
-/// to give `SV_VertexID` and `SV_InstanceID` their D3D meaning. They become plain `int` uniforms,
-/// zero unless the application sets them.
+/// OpenGL before 4.60 and GLSL ES have no `gl_BaseVertex` or `gl_BaseInstance`, which Slang
+/// subtracts from the vertex and instance index to give `SV_VertexID` and `SV_InstanceID` their D3D
+/// meaning. The base vertex becomes a plain `int` uniform, zero unless the application sets it.
+/// The base instance becomes zero: unlike Vulkan's instance index, `gl_InstanceID` never includes it.
 fn draw_parameters_as_uniforms(spirv: &mut Spirv) {
     let mut builtins = Vec::new();
     for inst in &spirv.code {
         if op(inst) == OP_DECORATE && inst.len() == 4 && inst[2] == DECORATION_BUILTIN {
             match inst[3] {
-                BUILTIN_BASE_VERTEX => builtins.push((inst[1], "SPIRV_Cross_BaseVertex")),
-                BUILTIN_BASE_INSTANCE => builtins.push((inst[1], "SPIRV_Cross_BaseInstance")),
+                BUILTIN_BASE_VERTEX => {
+                    builtins.push((inst[1], "SPIRV_Cross_BaseVertex", STORAGE_UNIFORM_CONSTANT))
+                }
+                BUILTIN_BASE_INSTANCE => builtins.push((inst[1], "_baseInstance", STORAGE_PRIVATE)),
                 _ => {}
             }
         }
@@ -619,30 +634,35 @@ fn draw_parameters_as_uniforms(spirv: &mut Spirv) {
     if builtins.is_empty() {
         return;
     }
-    let is_builtin = |id: u32| builtins.iter().any(|b| b.0 == id);
-    let mut pointers: Vec<(u32, u32)> = Vec::new();
+    let builtin = |id: u32| builtins.iter().find(|b| b.0 == id);
+    // (Input pointer type, storage class, replacement pointer type, zero constant for Private)
+    let mut pointers: Vec<(u32, u32, u32, u32)> = Vec::new();
     for inst in &spirv.code {
-        if op(inst) == OP_VARIABLE
-            && inst.len() >= 4
-            && is_builtin(inst[2])
-            && !pointers.iter().any(|p| p.0 == inst[1])
-        {
-            pointers.push((inst[1], 0));
+        if op(inst) != OP_VARIABLE || inst.len() < 4 {
+            continue;
+        }
+        if let Some(&(_, _, storage)) = builtin(inst[2]) {
+            if !pointers.iter().any(|p| p.0 == inst[1] && p.1 == storage) {
+                pointers.push((inst[1], storage, 0, 0));
+            }
         }
     }
     for pointer in &mut pointers {
-        pointer.1 = spirv.fresh_id();
+        pointer.2 = spirv.fresh_id();
+        if pointer.1 == STORAGE_PRIVATE {
+            pointer.3 = spirv.fresh_id();
+        }
     }
-    let mut code = Vec::with_capacity(spirv.code.len() + pointers.len() + builtins.len());
+    let mut code = Vec::with_capacity(spirv.code.len() + 2 * pointers.len() + builtins.len());
     let mut named = false;
     for inst in std::mem::take(&mut spirv.code) {
         match op(&inst) {
             OP_CAPABILITY if inst.get(1) == Some(&CAPABILITY_DRAW_PARAMETERS) => continue,
-            OP_DECORATE if inst.len() == 4 && is_builtin(inst[1]) => continue,
-            OP_NAME if inst.len() >= 2 && is_builtin(inst[1]) => continue,
+            OP_DECORATE if inst.len() == 4 && builtin(inst[1]).is_some() => continue,
+            OP_NAME if inst.len() >= 2 && builtin(inst[1]).is_some() => continue,
             OP_NAME | OP_MEMBER_NAME | OP_DECORATE if !named => {
                 named = true;
-                for (id, name) in &builtins {
+                for (id, name, _) in &builtins {
                     let mut operands = vec![*id];
                     operands.extend(encode(name));
                     code.push(instruction(OP_NAME, &operands));
@@ -652,25 +672,31 @@ fn draw_parameters_as_uniforms(spirv: &mut Spirv) {
         }
         match op(&inst) {
             OP_TYPE_POINTER if inst.len() == 4 => {
-                let replacement = pointers.iter().find(|p| p.0 == inst[1]).map(|p| p.1);
+                let original = inst[1];
                 let pointee = inst[3];
                 code.push(inst);
-                if let Some(id) = replacement {
-                    code.push(instruction(
-                        OP_TYPE_POINTER,
-                        &[id, STORAGE_UNIFORM_CONSTANT, pointee],
-                    ));
+                for &(_, storage, pointer, zero) in pointers.iter().filter(|p| p.0 == original) {
+                    code.push(instruction(OP_TYPE_POINTER, &[pointer, storage, pointee]));
+                    if storage == STORAGE_PRIVATE {
+                        code.push(instruction(OP_CONSTANT, &[pointee, zero, 0]));
+                    }
                 }
             }
-            OP_VARIABLE if inst.len() >= 4 && is_builtin(inst[2]) => {
-                let pointer = pointers
-                    .iter()
-                    .find(|p| p.0 == inst[1])
-                    .map_or(inst[1], |p| p.1);
-                code.push(instruction(
-                    OP_VARIABLE,
-                    &[pointer, inst[2], STORAGE_UNIFORM_CONSTANT],
-                ));
+            OP_VARIABLE if inst.len() >= 4 && builtin(inst[2]).is_some() => {
+                let Some(&(_, _, storage)) = builtin(inst[2]) else {
+                    continue;
+                };
+                let Some(&(_, _, pointer, zero)) =
+                    pointers.iter().find(|p| p.0 == inst[1] && p.1 == storage)
+                else {
+                    code.push(inst);
+                    continue;
+                };
+                let mut operands = vec![pointer, inst[2], storage];
+                if storage == STORAGE_PRIVATE {
+                    operands.push(zero);
+                }
+                code.push(instruction(OP_VARIABLE, &operands));
             }
             _ => code.push(inst),
         }

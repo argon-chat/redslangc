@@ -141,6 +141,42 @@ fn reflection_names_what_the_application_binds() {
 }
 
 #[test]
+fn names_agree_between_stages_and_with_the_code() {
+    let source = "struct Params { float4 filter; float4 common; };\n\
+                  ConstantBuffer<Params> params;\n\
+                  Texture2D a_b; Texture2D a; SamplerState c; SamplerState b_c;\n\
+                  [shader(\"fragment\")] float4 one(float2 uv : TEXCOORD0) : SV_Target\n\
+                  { return a_b.Sample(c, uv) * params.filter; }\n\
+                  [shader(\"fragment\")] float4 two(float2 uv : TEXCOORD0) : SV_Target\n\
+                  { return a.Sample(b_c, uv) + params.common; }";
+    let (one_code, one) = compile(source, "es300", "one").unwrap();
+    let (_, two) = compile(source, "es300", "two").unwrap();
+    assert_ne!(one["samplers"][0]["name"], two["samplers"][0]["name"]);
+    for member in one["uniformBlocks"][0]["members"].as_array().unwrap() {
+        let name = member["name"].as_str().unwrap();
+        assert!(
+            one_code.contains(&format!(" {name};")),
+            "{name}\n{one_code}"
+        );
+    }
+}
+
+#[test]
+fn instance_ids_ignore_the_base_instance() {
+    let source = "[shader(\"vertex\")] float4 main(uint instance : SV_InstanceID) : SV_Position\n\
+                  { return float4(float(instance), 0, 0, 1); }";
+    for profile in GlslLevel::PROFILES {
+        let (code, glsl) = compile(source, profile, "main").unwrap();
+        let uniforms = glsl["uniforms"].to_string();
+        assert!(!uniforms.contains("BaseInstance"), "{profile}: {uniforms}");
+        if code.contains("BaseInstance") {
+            assert!(code.contains("gl_InstanceID + "), "{profile}:\n{code}");
+        }
+        validate(&code, "vert");
+    }
+}
+
+#[test]
 fn what_a_level_lacks_is_a_compile_error() {
     let storage = "RWStructuredBuffer<float> values;\n\
                    [shader(\"fragment\")] float4 main() : SV_Target { values[0] = 1; return 0; }";

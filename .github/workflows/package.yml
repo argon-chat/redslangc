@@ -104,6 +104,7 @@ jobs:
           fi
           echo "$asset: $(wc -c < "$asset") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "ASSET=$asset" >> "$GITHUB_ENV"
+          echo "PACKAGE=$name" >> "$GITHUB_ENV"
           echo "CLI=extracted/$name/$exe" >> "$GITHUB_ENV"
 
       - name: Check packaged DXIL in separate processes
@@ -121,8 +122,15 @@ jobs:
           name: dxil-${{ matrix.target }}
           path: dxil/*.dxil
           if-no-files-found: error
+      # The release signs the Windows binaries and zips them afterwards.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.ref_type == 'tag' && !inputs.candidate
+        if: github.ref_type == 'tag' && !inputs.candidate && runner.os == 'Windows'
+        with:
+          name: windows-unsigned
+          path: ${{ env.PACKAGE }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type == 'tag' && !inputs.candidate && runner.os != 'Windows'
         with:
           name: redslangc-${{ matrix.target }}
           path: ${{ env.ASSET }}

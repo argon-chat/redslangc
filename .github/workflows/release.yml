@@ -21,8 +21,19 @@ jobs:
     if: github.event_name == 'push'
     uses: ./.github/workflows/package.yml
 
-  release:
+  sign:
     needs: build
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
+    uses: argon-chat/sign-action/.github/workflows/sign.yml@v1
+    with:
+      artifact: windows-unsigned
+      files: "**/*.exe **/*.dll"
+
+  release:
+    needs: sign
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -33,6 +44,15 @@ jobs:
           pattern: redslangc-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.sign.outputs.artifact }}
+          path: redslangc-${{ github.ref_name }}-x86_64-pc-windows-msvc
+      - name: Zip the signed Windows package
+        run: |
+          name="redslangc-$GITHUB_REF_NAME-x86_64-pc-windows-msvc"
+          test -f "$name/redslangc.exe" && test -f "$name/dxcompiler.dll"
+          zip -qr "dist/$name.zip" "$name"
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}

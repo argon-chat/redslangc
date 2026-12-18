@@ -26,6 +26,7 @@
 pub mod codegen;
 mod compiler;
 mod diagnostics;
+pub mod dxc;
 mod error;
 mod fs;
 mod reflection;

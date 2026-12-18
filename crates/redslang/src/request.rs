@@ -16,16 +16,22 @@ pub enum Target {
     Spirv,
     /// GLSL source.
     Glsl,
+    /// Shader model 6.0 bytecode, compiled from Slang's HLSL using DXC.
+    Dxil,
+    /// Shader model 5.1 bytecode, compiled from Slang's HLSL on Windows.
+    Dxbc,
 }
 
 impl Target {
     /// Every target, in a stable order.
-    pub const ALL: [Target; 5] = [
+    pub const ALL: [Target; 7] = [
         Target::Hlsl,
         Target::Wgsl,
         Target::Metal,
         Target::Spirv,
         Target::Glsl,
+        Target::Dxil,
+        Target::Dxbc,
     ];
 
     /// Lowercase name, as accepted by [`FromStr`].
@@ -36,23 +42,30 @@ impl Target {
             Target::Metal => "metal",
             Target::Spirv => "spirv",
             Target::Glsl => "glsl",
+            Target::Dxil => "dxil",
+            Target::Dxbc => "dxbc",
         }
     }
 
     /// Conventional file extension, without the dot.
     pub fn extension(self) -> &'static str {
         match self {
-            Target::Hlsl => "hlsl",
-            Target::Wgsl => "wgsl",
-            Target::Metal => "metal",
             Target::Spirv => "spv",
-            Target::Glsl => "glsl",
+            _ => self.name(),
         }
     }
 
     /// True when the output is binary rather than UTF-8 text.
     pub fn is_binary(self) -> bool {
-        matches!(self, Target::Spirv)
+        matches!(self, Target::Spirv | Target::Dxil | Target::Dxbc)
+    }
+
+    pub(crate) fn direct_profile(self) -> Option<&'static str> {
+        match self {
+            Target::Dxil => Some("sm_6_0"),
+            Target::Dxbc => Some("sm_5_1"),
+            _ => None,
+        }
     }
 
     /// Attaches a profile such as `sm_5_0` or `spirv_1_5`.
@@ -66,7 +79,7 @@ impl Target {
     /// `SlangCompileTarget` value.
     pub(crate) fn slang_format(self) -> i32 {
         match self {
-            Target::Hlsl => 5,
+            Target::Hlsl | Target::Dxil | Target::Dxbc => 5,
             Target::Wgsl => 28,
             Target::Metal => 24,
             Target::Spirv => 6,
@@ -92,6 +105,8 @@ impl FromStr for Target {
             "metal" | "msl" => Target::Metal,
             "spirv" | "spir-v" | "spv" => Target::Spirv,
             "glsl" => Target::Glsl,
+            "dxil" => Target::Dxil,
+            "dxbc" => Target::Dxbc,
             _ => {
                 let names: Vec<_> = Target::ALL.iter().map(|t| t.name()).collect();
                 return Err(format!(
@@ -286,6 +301,7 @@ pub struct Request {
     pub(crate) warnings_as_errors: bool,
     pub(crate) declarations: bool,
     pub(crate) interfaces: Vec<String>,
+    pub(crate) dxc: Option<PathBuf>,
 }
 
 impl Request {
@@ -308,12 +324,19 @@ impl Request {
             warnings_as_errors: false,
             declarations: false,
             interfaces: Vec::new(),
+            dxc: None,
         }
     }
 
     /// Adds an output target; compile once, get code for each.
     pub fn target(mut self, target: impl Into<TargetSpec>) -> Self {
         self.targets.push(target.into());
+        self
+    }
+
+    /// Overrides the DXC library or its directory for [`Target::Dxil`].
+    pub fn dxc(mut self, path: impl Into<PathBuf>) -> Self {
+        self.dxc = Some(path.into());
         self
     }
 
@@ -480,7 +503,7 @@ mod tests {
         assert_eq!(spec, Target::Hlsl.with_profile("sm_5_0"));
         assert_eq!("WGSL".parse::<TargetSpec>().unwrap(), Target::Wgsl.into());
         assert!("hlsl:".parse::<TargetSpec>().is_err());
-        assert!("dxil".parse::<TargetSpec>().is_err());
+        assert!("unknown".parse::<TargetSpec>().is_err());
         for target in Target::ALL {
             assert_eq!(target.name().parse::<Target>().unwrap(), target);
         }

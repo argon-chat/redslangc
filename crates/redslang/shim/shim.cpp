@@ -38,13 +38,15 @@ enum : uint32_t {
     RS_CODE = 1,
     RS_REFLECTION = 2,
     RS_MESSAGE = 3,
-    RS_DECLARATIONS = 4
+    RS_DECLARATIONS = 4,
+    RS_ENTRY_POINT = 5
 };
 enum : int32_t { RS_OK = 0, RS_COMPILE_FAILED = 1, RS_INVALID = 2, RS_SLANG_FAILED = 3 };
 
 struct rs_target {
     int32_t format;
     const char* profile;
+    uint8_t direct;
 };
 
 struct rs_entry_point {
@@ -495,12 +497,16 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         if (SLANG_FAILED(r) || !code) return RS_COMPILE_FAILED;
         sink.fn(sink.user, RS_CODE, i, code->getBufferPointer(), code->getBufferSize());
 
-        if (req.reflection) {
+        if (req.reflection || req.targets[i].direct) {
             diag.setNull();
             slang::ProgramLayout* layout = linked->getLayout(static_cast<SlangInt>(i), diag.writeRef());
             sink.blob(RS_DIAGNOSTICS, 0, diag);
+            if (layout && req.targets[i].direct && layout->getEntryPointCount() == 1) {
+                auto entry = layout->getEntryPointByIndex(0);
+                sink.text(RS_ENTRY_POINT, entry->getStage(), entry->getNameOverride());
+            }
             ComPtr<slang::IBlob> json;
-            if (layout && SLANG_SUCCEEDED(layout->toJson(json.writeRef())) && json) {
+            if (req.reflection && layout && SLANG_SUCCEEDED(layout->toJson(json.writeRef())) && json) {
                 sink.fn(sink.user, RS_REFLECTION, i, json->getBufferPointer(), json->getBufferSize());
             }
         }

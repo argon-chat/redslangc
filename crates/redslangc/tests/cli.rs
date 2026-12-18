@@ -111,11 +111,62 @@ fn several_targets_in_one_run() {
     let v = json(&out);
     assert!(v["hlsl"].as_str().unwrap().contains(" \"shader.slang\""));
     assert!(v["metal"].as_str().unwrap().contains("[[fragment]]"));
+    assert_eq!(v["reflection"], v["reflections"]["hlsl"]);
+    for target in ["hlsl", "wgsl", "metal", "spirv"] {
+        assert!(
+            v["reflections"][target]["entryPoints"].is_array(),
+            "{target}"
+        );
+    }
+    assert_ne!(
+        v["reflections"]["hlsl"]["parameters"][0]["binding"]["kind"],
+        v["reflections"]["wgsl"]["parameters"][0]["binding"]["kind"]
+    );
     assert!(
         v["spirv"].as_str().unwrap().starts_with("AwIjBw"),
         "SPIR-V magic, base64"
     );
     assert_eq!(v["diagnostics"], "");
+}
+
+#[test]
+fn direct_targets_work_as_a_request_without_a_source_target() {
+    if let Err(message) = redslang::dxc::Dxc::load() {
+        let required = std::env::var("REDSLANG_REQUIRE_BACKENDS")
+            .is_ok_and(|list| list.split(',').any(|b| b.trim() == "dxc"));
+        assert!(!required, "{message}");
+        return;
+    }
+    let mut targets = vec!["dxil"];
+    if cfg!(windows) {
+        targets.push("dxbc");
+    }
+    let request = serde_json::json!({
+        "target": targets,
+        "source": SHADER,
+        "entry": ["fs_main"],
+    })
+    .to_string();
+    let out = run_with_stdin(&["--request", "-"], &request);
+    let v = json(&out);
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v.get("hlsl").is_none());
+    for target in targets {
+        assert!(v[target].as_str().unwrap().starts_with("RFhCQ"));
+        assert_eq!(
+            v["reflections"][target]["entryPoints"][0]["name"],
+            "fs_main"
+        );
+    }
+}
+
+#[test]
+fn disabling_reflection_hides_both_json_forms() {
+    let out = run_with_stdin(&["--no-reflection", "-t", "hlsl", "-t", "metal"], SHADER);
+    let v = json(&out);
+    assert_eq!(v["ok"], true);
+    assert!(v["reflection"].is_null());
+    assert!(v["reflections"].is_null());
 }
 
 #[test]
@@ -140,7 +191,7 @@ fn compile_errors_exit_1_with_structured_messages() {
 fn tool_and_usage_errors_have_their_own_codes() {
     let missing = redslangc().arg("does-not-exist.slang").output().unwrap();
     assert_eq!(missing.status.code(), Some(3));
-    let usage = redslangc().args(["-t", "dxil"]).output().unwrap();
+    let usage = redslangc().args(["-t", "unknown"]).output().unwrap();
     assert_eq!(usage.status.code(), Some(2));
     let profile = run_with_stdin(&["-t", "hlsl:sm_99_9"], SHADER);
     assert_eq!(profile.status.code(), Some(3));
@@ -165,6 +216,7 @@ fn files_out_with_non_ascii_paths() {
 
     let out_dir = dir.join("выход");
     let reflection = dir.join("reflection.json");
+    let reflections = dir.join("reflections.json");
     let out = redslangc()
         .arg(&input)
         .args(["-t", "wgsl", "-t", "hlsl", "-I"])
@@ -179,6 +231,8 @@ fn files_out_with_non_ascii_paths() {
         .arg(&out_dir)
         .arg("--reflection")
         .arg(&reflection)
+        .arg("--reflections")
+        .arg(&reflections)
         .output()
         .unwrap();
     assert_eq!(
@@ -197,6 +251,9 @@ fn files_out_with_non_ascii_paths() {
     );
     let reflection: Value = serde_json::from_slice(&std::fs::read(&reflection).unwrap()).unwrap();
     assert!(reflection["entryPoints"].is_array());
+    let all: Value = serde_json::from_slice(&std::fs::read(&reflections).unwrap()).unwrap();
+    assert_eq!(all["wgsl"], reflection);
+    assert!(all["hlsl"]["entryPoints"].is_array());
 
     let single = dir.join("single.metal");
     let out = redslangc()

@@ -1,4 +1,4 @@
-//! Microsoft's `dxcompiler` library, loaded at run time, through `IDxcCompiler3`.
+//! Microsoft's `dxcompiler` and `d3dcompiler_47` back ends for HLSL.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};

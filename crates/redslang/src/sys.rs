@@ -7,6 +7,7 @@ pub(crate) const RS_CODE: u32 = 1;
 pub(crate) const RS_REFLECTION: u32 = 2;
 pub(crate) const RS_MESSAGE: u32 = 3;
 pub(crate) const RS_DECLARATIONS: u32 = 4;
+pub(crate) const RS_ENTRY_POINT: u32 = 5;
 
 pub(crate) const RS_OK: i32 = 0;
 pub(crate) const RS_COMPILE_FAILED: i32 = 1;
@@ -30,6 +31,7 @@ pub(crate) type SinkFn = unsafe extern "C" fn(
 pub(crate) struct RsTarget {
     pub format: i32,
     pub profile: *const c_char,
+    pub direct: u8,
 }
 
 #[repr(C)]

@@ -2,7 +2,6 @@
 //! metallibs for Metal, translated by naga with the binding maps wgpu-hal derives from the
 //! pipeline layout, so that each blob can replace the WGSL through wgpu's shader passthrough.
 
-mod dxc;
 mod maps;
 mod metal;
 mod reflect;
@@ -19,7 +18,7 @@ use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use naga::{AddressSpace, Module, ShaderStage, TypeInner};
 use sha2::{Digest, Sha256};
 
-pub use dxc::{DXC_VARIABLE, Dxc, FXC_FLAGS, Fxc};
+pub use crate::dxc::{DXC_VARIABLE, Dxc, FXC_FLAGS, Fxc};
 pub use hlsl::ShaderModel;
 pub use metal::{MACOS_MIN, MSL_VERSION};
 pub use reflect::{

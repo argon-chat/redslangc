@@ -14,13 +14,13 @@ links = "slang"
 
 [features]
 # `redslang::codegen`: SPIR-V, DXIL and metallib from WGSL, and the DXC download at build time.
-codegen = ["dep:naga", "dep:naga-types", "dep:libloading", "dep:sha2"]
+codegen = ["dep:naga", "dep:naga-types", "dep:sha2"]
 
 [dependencies]
 # Exact: the generated code must match what wgpu's backends derive with this naga.
 naga = { version = "=31.0.1", features = ["wgsl-in", "spv-out", "hlsl-out", "msl-out"], optional = true }
 naga-types = { version = "=31.0.1", optional = true }
-libloading = { version = "0.8", optional = true }
+libloading = "0.8"
 sha2 = { version = "0.10", optional = true }
 
 [build-dependencies]

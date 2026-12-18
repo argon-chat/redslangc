@@ -3,6 +3,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use crate::diagnostics::Diagnostics;
+use crate::dxc::{Dxc, Fxc};
 use crate::error::Error;
 use crate::fs::Resolver;
 use crate::reflection::repair_json;
@@ -23,7 +24,7 @@ pub fn slang_version() -> &'static str {
 pub struct TargetOutput {
     /// The target and profile this was compiled for.
     pub spec: TargetSpec,
-    /// Generated code: UTF-8 text, or SPIR-V words for [`Target::Spirv`].
+    /// Generated code as UTF-8 text or raw bytes for binary targets.
     pub code: Vec<u8>,
     /// Reflection JSON for this target's layout, when requested.
     pub reflection: Option<String>,
@@ -60,6 +61,11 @@ impl Output {
     /// The first output for `target`.
     pub fn get(&self, target: Target) -> Option<&TargetOutput> {
         self.targets.iter().find(|t| t.spec.target == target)
+    }
+
+    /// This target's reflection JSON, when requested.
+    pub fn reflection(&self, target: Target) -> Option<&str> {
+        self.get(target)?.reflection.as_deref()
     }
 }
 
@@ -119,6 +125,21 @@ impl Compiler {
         if request.targets.is_empty() {
             return Err(Error::InvalidInput("no targets requested".into()));
         }
+        for spec in &request.targets {
+            if spec.target == Target::Dxbc && !cfg!(windows) {
+                return Err(Error::InvalidInput(
+                    "dxbc needs d3dcompiler_47.dll; build this target on Windows".into(),
+                ));
+            }
+            if let Some(profile) = spec.target.direct_profile() {
+                if spec.profile.as_deref().is_some_and(|p| p != profile) {
+                    return Err(Error::InvalidInput(format!(
+                        "{} requires profile {profile}",
+                        spec.target
+                    )));
+                }
+            }
+        }
         let strings = Strings::new(request)?;
         let targets: Vec<sys::RsTarget> = request
             .targets
@@ -127,6 +148,7 @@ impl Compiler {
             .map(|(spec, profile)| sys::RsTarget {
                 format: spec.target.slang_format(),
                 profile: profile.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+                direct: spec.target.direct_profile().is_some().into(),
             })
             .collect();
         let search_paths: Vec<*const c_char> =
@@ -184,6 +206,7 @@ impl Compiler {
             reflection: vec![None; targets.len()],
             messages: Vec::new(),
             declarations: None,
+            entry: None,
         };
         // SAFETY: every pointer in `raw` borrows from locals that outlive the call; the shim
         // invokes `read_callback` and `sink_callback` only during it, with the user pointers we pass.
@@ -252,8 +275,51 @@ impl Compiler {
             .zip(collected.reflection)
         {
             let mut code = code.unwrap_or_default();
-            while !spec.target.is_binary() && code.last() == Some(&0) {
+            while spec.target != Target::Spirv && code.last() == Some(&0) {
                 code.pop();
+            }
+            if let Some(profile) = spec.target.direct_profile() {
+                let Some((stage, entry)) = &collected.entry else {
+                    return Err(Error::InvalidInput(format!(
+                        "{} needs exactly one entry point; select one with --entry",
+                        spec.target
+                    )));
+                };
+                let prefix = match stage {
+                    1 => "vs",
+                    2 => "hs",
+                    3 => "ds",
+                    4 => "gs",
+                    5 => "ps",
+                    6 => "cs",
+                    _ => {
+                        return Err(Error::InvalidInput(format!(
+                            "entry point `{entry}` has a stage unsupported by {profile}"
+                        )));
+                    }
+                };
+                let profile = profile.replacen("sm", prefix, 1);
+                let hlsl = std::str::from_utf8(&code)
+                    .map_err(|e| Error::InvalidInput(format!("invalid HLSL from Slang: {e}")))?;
+                let result = if spec.target == Target::Dxil {
+                    let dxc = request
+                        .dxc
+                        .as_deref()
+                        .map_or_else(Dxc::load, Dxc::load_from)
+                        .map_err(Error::InvalidInput)?;
+                    dxc.compile(hlsl, entry, &profile, &["-HV", "2018", "-Ges"])
+                } else {
+                    Fxc::load()
+                        .map_err(Error::InvalidInput)?
+                        .compile(hlsl, entry, &profile)
+                };
+                code = result.map_err(|message| Error::Compile {
+                    diagnostics: Diagnostics::parse(format!(
+                        "{}error: {entry} ({profile}): {message}\n",
+                        collected.diagnostics
+                    )),
+                    declarations: collected.declarations.clone(),
+                })?;
             }
             outputs.push(TargetOutput {
                 spec: spec.clone(),
@@ -275,6 +341,7 @@ struct Collected {
     reflection: Vec<Option<Vec<u8>>>,
     messages: Vec<(usize, String)>,
     declarations: Option<String>,
+    entry: Option<(usize, String)>,
 }
 
 unsafe extern "C" fn read_callback(
@@ -337,6 +404,9 @@ unsafe extern "C" fn sink_callback(
         sys::RS_DECLARATIONS => {
             collected.declarations = Some(String::from_utf8_lossy(bytes).into_owned());
         }
+        sys::RS_ENTRY_POINT => {
+            collected.entry = Some((index, String::from_utf8_lossy(bytes).into_owned()));
+        }
         _ => {}
     }
 }
@@ -394,7 +464,13 @@ impl Strings {
             profiles: request
                 .targets
                 .iter()
-                .map(|t| t.profile.as_deref().map(|p| c("profile", p)).transpose())
+                .map(|t| {
+                    t.profile
+                        .as_deref()
+                        .or(t.target.direct_profile())
+                        .map(|p| c("profile", p))
+                        .transpose()
+                })
                 .collect::<Result<_, _>>()?,
             search_paths,
             defines: request

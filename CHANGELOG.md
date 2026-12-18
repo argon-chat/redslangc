@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.0 (2026-12-18)
+
+- `dxil` and `dxbc` compile a single entry point from Slang through HLSL to shader model 6.0
+  and 5.1 respectively. DXBC requires Windows. The Rust equivalents are `Target::Dxil` and
+  `Target::Dxbc`.
+- `reflections` and `--reflections FILE` provide layouts keyed by target name.
+  `reflection` and `--reflection FILE` still give the first layout. Rust callers can use
+  `Output::reflection(target)`.
+- Slang 2026.23.1+redslang.5e247803 accepts `float4 : SV_ClipDistance` and emits clip
+  arrays and indexed blend outputs for Metal and WGSL. Fragment outputs can be returned
+  in nested structures or written through `out` parameters.
+
 ## 0.6.0 (2026-12-17)
 
 - Regenerate checked-in DXIL when upgrading. The compiler identifier and shader hash change

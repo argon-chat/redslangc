@@ -43,7 +43,7 @@ struct Cli {
     /// `include`, `define` and `entry` (arrays), `matrix-layout`, `optimization`, `debug`,
     /// `no-line-directives`, `warnings-as-errors`, `wgsl-reflection`, `declarations`, `interface`
     /// (an array) and `codegen` (the --codegen
-    /// object; `source` may then be left out if it has `wgsl`). -o, --out-dir, --reflection and
+    /// object; `source` may then be left out if it has `wgsl`). -o, --out-dir, --reflection, --reflections and
     /// --no-reflection stay on the command line. For example:
     ///
     /// {"source": "import sk; ...", "source-name": "effects/glow.slang", "import": {"sk":
@@ -74,8 +74,9 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     dxc: Option<PathBuf>,
 
-    /// Output target, repeatable: hlsl, wgsl, metal, spirv, glsl. Append `:PROFILE`
-    /// for a profile, e.g. `hlsl:sm_5_0`.
+    /// Output target, repeatable: hlsl, wgsl, metal, spirv, glsl, dxil (6.0), dxbc (5.1,
+    /// Windows). Append `:PROFILE` for a profile, e.g. `hlsl:sm_5_0`. DXIL and DXBC
+    /// compile one entry point; use --entry to select it.
     #[arg(
         short,
         long = "target",
@@ -95,6 +96,10 @@ struct Cli {
     /// Also write the first target's reflection JSON to FILE.
     #[arg(long, value_name = "FILE")]
     reflection: Option<PathBuf>,
+
+    /// Write every target's reflection JSON to FILE, keyed by target name.
+    #[arg(long, value_name = "FILE")]
+    reflections: Option<PathBuf>,
 
     /// Leave reflection out of the JSON output.
     #[arg(long)]
@@ -358,6 +363,7 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
             let out = json!({
                 "ok": ok,
                 "reflection": null,
+                "reflections": null,
                 "diagnostics": "",
                 "messages": [],
                 "codegen": value,
@@ -400,8 +406,11 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
         })
         .line_directives(!cli.no_line_directives)
         .warnings_as_errors(cli.warnings_as_errors)
-        .reflection(cli.reflection.is_some() || !cli.no_reflection)
+        .reflection(cli.reflection.is_some() || cli.reflections.is_some() || !cli.no_reflection)
         .declarations(cli.declarations);
+    if let Some(path) = &cli.dxc {
+        request = request.dxc(path);
+    }
     for interface in &cli.interfaces {
         request = request.interface(interface);
     }
@@ -607,11 +616,27 @@ fn print_json(value: &Value) -> Result<(), String> {
 }
 
 fn write_reflection(cli: &Cli, output: &Output) -> Result<(), String> {
-    let Some(file) = &cli.reflection else {
-        return Ok(());
-    };
-    let json = output.targets[0].reflection.as_deref().unwrap_or("null");
-    write_file(file, json.as_bytes())
+    if let Some(file) = &cli.reflection {
+        let json = output.targets[0].reflection.as_deref().unwrap_or("null");
+        write_file(file, json.as_bytes())?;
+    }
+    if let Some(file) = &cli.reflections {
+        write_file(file, reflections(output).to_string().as_bytes())?;
+    }
+    Ok(())
+}
+
+fn reflections(output: &Output) -> Value {
+    let mut map = Map::new();
+    for target in &output.targets {
+        let value = target
+            .reflection
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or(Value::Null);
+        map.insert(target.target().name().into(), value);
+    }
+    Value::Object(map)
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -631,16 +656,16 @@ fn json_success(cli: &Cli, output: &Output) -> Value {
         };
         map.insert(target.target().name().into(), code);
     }
-    let reflection = if cli.no_reflection {
+    let layouts = if cli.no_reflection {
         Value::Null
     } else {
-        output.targets[0]
-            .reflection
-            .as_deref()
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or(Value::Null)
+        reflections(output)
     };
-    map.insert("reflection".into(), reflection);
+    map.insert(
+        "reflection".into(),
+        layouts[output.targets[0].target().name()].clone(),
+    );
+    map.insert("reflections".into(), layouts);
     map.insert(
         "diagnostics".into(),
         Value::String(output.diagnostics.raw.clone()),
@@ -673,6 +698,7 @@ fn json_failure(cli: &Cli, diagnostics: &Diagnostics, declarations: Option<&str>
         map.insert(spec.target.name().into(), Value::Null);
     }
     map.insert("reflection".into(), Value::Null);
+    map.insert("reflections".into(), Value::Null);
     map.insert("diagnostics".into(), Value::String(diagnostics.raw.clone()));
     map.insert("messages".into(), messages(diagnostics));
     insert_declarations(cli, &mut map, declarations);

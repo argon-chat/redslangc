@@ -36,7 +36,7 @@ const DXC: &[(&str, &str)] = &[
 const SLANG_VERSION: &str = "2026.23.1";
 /// The `slang prebuilt` release for this Slang and patch set: `slang-v<version>-<patch hash>`.
 const RELEASE_URL: &str =
-    "https://github.com/argon-chat/redslangc/releases/download/slang-v2026.23.1-5e247803";
+    "https://github.com/argon-chat/redslangc/releases/download/slang-v2026.23.1-f80d4448";
 
 /// Prebuilt archives (`slang-<version>-<key>.tar.gz`) and their sha256, from the release's
 /// SHA256SUMS. Windows has one build per MSVC runtime: `mt` for `+crt-static`, `md` otherwise.
@@ -44,23 +44,23 @@ const RELEASE_URL: &str =
 const PREBUILT: &[(&str, &str)] = &[
     (
         "x86_64-pc-windows-msvc-mt",
-        "226940323052ca4f0ee8657e6e2db5bb33ed490e29cb910b69839eb479dc77f0",
+        "67368ac89b657b4998dec4b637515ecbebfce60753209e167b299a48c46f81e5",
     ),
     (
         "x86_64-pc-windows-msvc-md",
-        "b839b15f342aa17d03c23a924e87d3127e65731a38297f163b7f5d9439819360",
+        "177d32028d47e47531ae2d5d90864606189684e2c32091851c9c0c5cc3959047",
     ),
     (
         "x86_64-unknown-linux-gnu",
-        "013626a49a9bded6528ef917d6167dd2a35a3b67f38399aac9ff974b023731b3",
+        "b8745299fd8a017fbad2d2ef5845a7fd6d765def874ea94295d283c8d3ff308e",
     ),
     (
         "aarch64-unknown-linux-gnu",
-        "4549f36d681a553d0e94877363bdc29f78c9590f53bfc9c25cec08acf46eb4a3",
+        "b2d2c72218b930fd11e7b4486e82c5022918ee031dd4b9a8eddbef460af20ed1",
     ),
     (
         "aarch64-apple-darwin",
-        "321116cf2738159181915ad94dd70d0cc6c515d05999bd7f196804309de6f642",
+        "61cdee5b676a5f36df64fafbf293d3f66295bad33ab447c0e8dd64361863d31c",
     ),
 ];
 

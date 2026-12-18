@@ -347,8 +347,10 @@ index them. A module function can ask for any other directive with Slang's
 `__wgsl_extension(name)` modifier; every shader that calls it gets `enable name;`. Other patches
 make [attribute aliases](#attribute-aliases) work per target and with WGSL's texel format names,
 say where a storage texture WGSL cannot read and write is declared, and add a texture's `shadow`
-flag to the reflection JSON. Each patch
-starts with a description of what it changes, the archives carry them under
+flag to the reflection JSON. The WGSL backend can emit `let` for immutable scalar and vector
+temporaries whose address is never taken.
+
+Each patch starts with a description of what it changes, the archives carry them under
 `licenses/slang-patches`, and their `VERSION` (like `redslangc --version`) reads
 `2026.23.1+redslang.<hash of the patches>`.
 

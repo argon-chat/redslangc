@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 (2026-12-18)
+
+- Slang 2026.23.1+redslang.f80d4448 uses WGSL `let` for immutable local values where possible,
+  reducing the loads and stores naga emits in SPIR-V.
+
 ## 0.7.0 (2026-12-18)
 
 - `dxil` and `dxbc` compile a single entry point from Slang through HLSL to shader model 6.0

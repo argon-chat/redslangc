@@ -161,6 +161,21 @@ fn direct_targets_work_as_a_request_without_a_source_target() {
 }
 
 #[test]
+fn glsl_levels_come_from_the_request_target() {
+    let request = serde_json::json!({ "target": ["glsl:es300"], "source": SHADER }).to_string();
+    let v = json(&run_with_stdin(&["--request", "-"], &request));
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["glsl"].as_str().unwrap().starts_with("#version 300 es\n"));
+    assert_eq!(v["reflections"]["glsl"]["glsl"]["version"], "300 es");
+
+    for profile in ["glsl:es100", "glsl:glsl_330"] {
+        let request = serde_json::json!({ "target": [profile], "source": SHADER }).to_string();
+        let out = run_with_stdin(&["--request", "-"], &request);
+        assert_eq!(out.status.code(), Some(2), "{profile}");
+    }
+}
+
+#[test]
 fn disabling_reflection_hides_both_json_forms() {
     let out = run_with_stdin(&["--no-reflection", "-t", "hlsl", "-t", "metal"], SHADER);
     let v = json(&out);

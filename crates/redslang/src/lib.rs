@@ -29,6 +29,7 @@ mod diagnostics;
 pub mod dxc;
 mod error;
 mod fs;
+mod gl;
 mod reflection;
 mod request;
 mod sys;
@@ -38,6 +39,6 @@ pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use error::Error;
 pub use reflection::repair_json;
 pub use request::{
-    DebugInfo, EntryPoint, EntryPointArg, MatrixLayout, Optimization, Request, Stage, Target,
-    TargetSpec, sanitize_identifier,
+    DebugInfo, EntryPoint, EntryPointArg, GlslLevel, MatrixLayout, Optimization, Request, Stage,
+    Target, TargetSpec, sanitize_identifier,
 };

@@ -68,6 +68,7 @@ jobs:
           mkdir "$name" extracted
           cp "target/release/$exe" LICENSE README.md CHANGELOG.md "$name/"
           cp -r prebuilt/slang-*/licenses "$name/licenses"
+          cp licenses/spirv-cross.txt "$name/licenses/"
           dxc=(prebuilt/dxc-*-"$TARGET"-*)
           if [ -n "${REDSLANG_DXC_DIR:-}" ]; then dxc=(candidate); fi
           test "${#dxc[@]}" -eq 1

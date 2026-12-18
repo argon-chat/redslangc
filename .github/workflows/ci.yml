@@ -51,20 +51,22 @@ jobs:
             require: dxc
           - name: linux-x86_64
             os: ubuntu-24.04
-            require: dxc,vulkan
+            require: dxc,vulkan,glslang
           - name: linux-aarch64
             os: ubuntu-24.04-arm
-            require: dxc,vulkan
+            require: dxc,vulkan,glslang
           - name: macos-aarch64
             os: macos-15
-            require: dxc,metal
+            require: dxc,metal,glslang
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
       REDSLANG_REQUIRE_BACKENDS: ${{ matrix.require }}
     steps:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers glslang-tools
+      - if: runner.os == 'macOS'
+        run: brew install glslang
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
         with:

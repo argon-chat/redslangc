@@ -25,7 +25,7 @@ or download a binary from the [releases](https://github.com/argon-chat/redslangc
 the `dxcompiler` shared library beside `redslangc` for [backend code](#backend-code). Keep both
 files together. Linux requires glibc 2.35 or newer and macOS requires version 11 or newer.
 On Windows, `redslangc.exe` and `dxcompiler.dll` are Authenticode-signed; check the provenance of
-either with `gh attestation verify redslangc.exe --repo argon-chat/redslangc`.
+either with `gh attestation verify redslangc.exe --repo argon-chat/redslangc --signer-repo argon-chat/sign-action`.
 
 Building needs a C++17 compiler for the small shim between Rust and Slang's C++ API. The first
 build downloads a prebuilt static Slang (see [Slang](#slang)). A release build such as

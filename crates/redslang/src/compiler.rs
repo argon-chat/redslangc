@@ -6,6 +6,7 @@ use crate::diagnostics::Diagnostics;
 use crate::dxc::{Dxc, Fxc};
 use crate::error::Error;
 use crate::fs::Resolver;
+use crate::gl::{add_reflection, cross_compile};
 use crate::reflection::repair_json;
 use crate::request::{DebugInfo, MatrixLayout, Optimization, Request, Target, TargetSpec};
 use crate::sys;
@@ -139,6 +140,9 @@ impl Compiler {
                     )));
                 }
             }
+            if let Some(Err(message)) = spec.glsl_level() {
+                return Err(Error::InvalidInput(message));
+            }
         }
         let strings = Strings::new(request)?;
         let targets: Vec<sys::RsTarget> = request
@@ -146,9 +150,13 @@ impl Compiler {
             .iter()
             .zip(&strings.profiles)
             .map(|(spec, profile)| sys::RsTarget {
-                format: spec.target.slang_format(),
+                format: match spec.gl_level() {
+                    Some(_) => Target::Spirv.slang_format(),
+                    None => spec.target.slang_format(),
+                },
                 profile: profile.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
-                direct: spec.target.direct_profile().is_some().into(),
+                direct: (spec.target.direct_profile().is_some() || spec.gl_level().is_some())
+                    .into(),
             })
             .collect();
         let search_paths: Vec<*const c_char> =
@@ -275,6 +283,20 @@ impl Compiler {
             .zip(collected.reflection)
         {
             let mut code = code.unwrap_or_default();
+            let mut reflection =
+                reflection.map(|json| repair_json(&String::from_utf8_lossy(&json)));
+            if let Some(level) = spec.gl_level() {
+                let entry = collected.entry.as_ref().map(|(_, name)| name.as_str());
+                let gl = cross_compile(&code, level, entry).map_err(|message| Error::Compile {
+                    diagnostics: Diagnostics::parse(format!(
+                        "{}error: {message}\n",
+                        collected.diagnostics
+                    )),
+                    declarations: collected.declarations.clone(),
+                })?;
+                code = gl.code.into_bytes();
+                reflection = reflection.map(|json| add_reflection(&json, &gl.reflection));
+            }
             while spec.target != Target::Spirv && code.last() == Some(&0) {
                 code.pop();
             }
@@ -324,7 +346,7 @@ impl Compiler {
             outputs.push(TargetOutput {
                 spec: spec.clone(),
                 code,
-                reflection: reflection.map(|json| repair_json(&String::from_utf8_lossy(&json))),
+                reflection,
             });
         }
         Ok(Output {
@@ -467,6 +489,7 @@ impl Strings {
                 .map(|t| {
                     t.profile
                         .as_deref()
+                        .filter(|_| t.target != Target::Glsl)
                         .or(t.target.direct_profile())
                         .map(|p| c("profile", p))
                         .transpose()

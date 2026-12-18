@@ -118,13 +118,105 @@ impl FromStr for Target {
     }
 }
 
+/// The GLSL dialect of a [`Target::Glsl`] output, chosen by its profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GlslLevel {
+    /// No profile: Vulkan GLSL 4.50 with separate textures and samplers and descriptor sets.
+    Vulkan,
+    /// `330` to `460`: desktop OpenGL GLSL.
+    Desktop(u16),
+    /// `es300`: GLSL ES 3.00, for WebGL 2 and OpenGL ES 3.0.
+    Es300,
+}
+
+impl GlslLevel {
+    /// Every profile the `glsl` target accepts.
+    pub const PROFILES: [&'static str; 9] = [
+        "es300", "330", "400", "410", "420", "430", "440", "450", "460",
+    ];
+
+    /// The level for a `glsl` profile; `None` is [`GlslLevel::Vulkan`].
+    pub fn from_profile(profile: Option<&str>) -> Result<GlslLevel, String> {
+        let Some(profile) = profile else {
+            return Ok(GlslLevel::Vulkan);
+        };
+        match profile.to_ascii_lowercase().as_str() {
+            "es300" => Ok(GlslLevel::Es300),
+            "es100" => Err(
+                "glsl:es100 (GLSL ES 1.00, WebGL 1) is not supported; use glsl:es300 for WebGL 2 \
+                 and OpenGL ES 3.0"
+                    .into(),
+            ),
+            p => match p.parse::<u16>() {
+                Ok(v @ (330 | 400 | 410 | 420 | 430 | 440 | 450 | 460)) => {
+                    Ok(GlslLevel::Desktop(v))
+                }
+                _ => Err(format!(
+                    "unknown profile `{profile}` for target glsl (expected one of: {}, or none \
+                     for Vulkan GLSL)",
+                    GlslLevel::PROFILES.join(", ")
+                )),
+            },
+        }
+    }
+
+    /// The profile name, as in `glsl:es300`; `None` for Vulkan GLSL.
+    pub fn profile(self) -> Option<String> {
+        match self {
+            GlslLevel::Vulkan => None,
+            GlslLevel::Desktop(v) => Some(v.to_string()),
+            GlslLevel::Es300 => Some("es300".into()),
+        }
+    }
+
+    /// What follows `#version`.
+    pub fn version(self) -> String {
+        match self {
+            GlslLevel::Vulkan => "450".into(),
+            GlslLevel::Desktop(v) => v.to_string(),
+            GlslLevel::Es300 => "300 es".into(),
+        }
+    }
+
+    /// True for GLSL ES.
+    pub fn is_es(self) -> bool {
+        self == GlslLevel::Es300
+    }
+}
+
+impl fmt::Display for GlslLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.profile() {
+            Some(profile) => write!(f, "glsl:{profile}"),
+            None => f.write_str("glsl"),
+        }
+    }
+}
+
 /// A target plus an optional profile.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TargetSpec {
     /// The output language.
     pub target: Target,
-    /// Profile name passed to Slang's `findProfile`, e.g. `sm_5_0`.
+    /// Profile name passed to Slang's `findProfile`, e.g. `sm_5_0`; for [`Target::Glsl`], one of
+    /// [`GlslLevel::PROFILES`].
     pub profile: Option<String>,
+}
+
+impl TargetSpec {
+    /// The GLSL dialect for a `glsl` target; `None` for other targets.
+    pub fn glsl_level(&self) -> Option<Result<GlslLevel, String>> {
+        (self.target == Target::Glsl).then(|| GlslLevel::from_profile(self.profile.as_deref()))
+    }
+
+    /// A `glsl` target compiled through SPIR-V for OpenGL or GLSL ES.
+    pub(crate) fn gl_level(&self) -> Option<GlslLevel> {
+        match self.glsl_level() {
+            Some(Ok(GlslLevel::Vulkan)) | Some(Err(_)) | None => None,
+            Some(Ok(level)) => Some(level),
+        }
+    }
 }
 
 impl From<Target> for TargetSpec {
@@ -141,13 +233,17 @@ impl FromStr for TargetSpec {
 
     /// Parses `TARGET` or `TARGET:PROFILE`, e.g. `hlsl:sm_5_0`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.split_once(':') {
+        let spec: TargetSpec = match s.split_once(':') {
             Some((target, profile)) if !profile.is_empty() => {
-                Ok(target.parse::<Target>()?.with_profile(profile))
+                target.parse::<Target>()?.with_profile(profile)
             }
-            Some(_) => Err(format!("`{s}`: empty profile after `:`")),
-            None => Ok(s.parse::<Target>()?.into()),
+            Some(_) => return Err(format!("`{s}`: empty profile after `:`")),
+            None => s.parse::<Target>()?.into(),
+        };
+        if let Some(Err(message)) = spec.glsl_level() {
+            return Err(message);
         }
+        Ok(spec)
     }
 }
 
@@ -504,6 +600,16 @@ mod tests {
         assert_eq!("WGSL".parse::<TargetSpec>().unwrap(), Target::Wgsl.into());
         assert!("hlsl:".parse::<TargetSpec>().is_err());
         assert!("unknown".parse::<TargetSpec>().is_err());
+        for profile in GlslLevel::PROFILES {
+            let spec: TargetSpec = format!("glsl:{profile}").parse().unwrap();
+            assert_eq!(
+                spec.glsl_level().unwrap().unwrap().profile().as_deref(),
+                Some(profile)
+            );
+        }
+        for rejected in ["glsl:es100", "glsl:glsl_330", "glsl:es310", "glsl:150"] {
+            assert!(rejected.parse::<TargetSpec>().is_err(), "{rejected}");
+        }
         for target in Target::ALL {
             assert_eq!(target.name().parse::<Target>().unwrap(), target);
         }

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The `glsl` target takes a GLSL level as its profile: `glsl:es300` for WebGL 2 and OpenGL ES
+  3.0, and `glsl:330`, `400`, `410`, `420`, `430`, `440`, `450` and `460` for desktop OpenGL.
+  Plain `glsl` is still Vulkan GLSL 450. These levels cross-compile Slang's SPIR-V with
+  SPIRV-Cross. Textures are combined with their samplers, bindings are removed and varyings
+  are matched by name. The reflection's `glsl` object lists the names to bind and the
+  texture and sampler behind each combined sampler. A feature the level lacks fails with a
+  diagnostic naming both. Rust callers can use `Target::Glsl.with_profile("es300")` and
+  `GlslLevel`.
+- Every unknown `glsl` profile is rejected, including Slang names such as `glsl_330` that were
+  accepted and ignored before. `glsl:es100` (WebGL 1) is not supported.
+
 ## 0.7.1 (2026-12-18)
 
 - Slang 2026.23.1+redslang.f80d4448 uses WGSL `let` for immutable local values where possible,

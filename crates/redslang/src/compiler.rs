@@ -108,8 +108,9 @@ impl Compiler {
         let result = {
             // Slang's one-time global initialization is not documented as thread-safe.
             let _guard = CREATE.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: `global` is a valid out-pointer.
-            unsafe { sys::rs_global_session_create(&mut global) }
+            let prelude = concat!(include_str!("cpu-prelude.h"), "\0");
+            // SAFETY: `global` is a valid out-pointer and the prelude is static and NUL-terminated.
+            unsafe { sys::rs_global_session_create(&mut global, prelude.as_ptr().cast()) }
         };
         if result < 0 || global.is_null() {
             return Err(Error::Slang {
@@ -127,6 +128,11 @@ impl Compiler {
             return Err(Error::InvalidInput("no targets requested".into()));
         }
         for spec in &request.targets {
+            if spec.target == Target::Cpp && spec.profile.is_some() {
+                return Err(Error::InvalidInput(
+                    "cpp takes no profile, omit the profile suffix".into(),
+                ));
+            }
             if spec.target == Target::Dxbc && !cfg!(windows) {
                 return Err(Error::InvalidInput(
                     "dxbc needs d3dcompiler_47.dll; build this target on Windows".into(),
@@ -300,6 +306,15 @@ impl Compiler {
             while spec.target != Target::Spirv && code.last() == Some(&0) {
                 code.pop();
             }
+            if spec.target == Target::Cpp {
+                let layout = reflection
+                    .as_deref()
+                    .expect("the CPU shim always emits layout");
+                embed_layout(&mut code, layout);
+                if !request.reflection {
+                    reflection = None;
+                }
+            }
             if let Some(profile) = spec.target.direct_profile() {
                 let Some((stage, entry)) = &collected.entry else {
                     return Err(Error::InvalidInput(format!(
@@ -355,6 +370,20 @@ impl Compiler {
             declarations: collected.declarations,
         })
     }
+}
+
+// Embed the same repaired JSON the host receives, including Slang's nested struct layouts.
+fn embed_layout(code: &mut Vec<u8>, layout: &str) {
+    code.extend_from_slice(b"\nREDSLANG_EXPORT const char* redslang_v1_layout() {\n    return \"");
+    for byte in layout.bytes() {
+        match byte {
+            b'\\' | b'"' => code.extend_from_slice(&[b'\\', byte]),
+            b'\n' => code.extend_from_slice(b"\\n\"\n        \""),
+            b'\r' => code.extend_from_slice(b"\\r"),
+            _ => code.push(byte),
+        }
+    }
+    code.extend_from_slice(b"\";\n}\n");
 }
 
 struct Collected {

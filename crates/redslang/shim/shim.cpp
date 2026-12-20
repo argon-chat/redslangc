@@ -367,6 +367,8 @@ private:
     std::string out_;
 };
 
+#include "cpu.h"
+
 slang::CompilerOptionEntry int_option(slang::CompilerOptionName name, int32_t value) {
     slang::CompilerOptionEntry e;
     e.name = name;
@@ -473,42 +475,63 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         }
     }
 
-    std::vector<slang::IComponentType*> components{module};
-    for (auto& ep : entries) components.push_back(ep);
-    ComPtr<slang::IComponentType> composite;
-    diag.setNull();
-    r = session->createCompositeComponentType(
-        components.data(), static_cast<SlangInt>(components.size()), composite.writeRef(),
-        diag.writeRef());
-    sink.blob(RS_DIAGNOSTICS, 0, diag);
-    if (SLANG_FAILED(r) || !composite) return RS_COMPILE_FAILED;
-
-    ComPtr<slang::IComponentType> linked;
-    diag.setNull();
-    r = composite->link(linked.writeRef(), diag.writeRef());
-    sink.blob(RS_DIAGNOSTICS, 0, diag);
-    if (SLANG_FAILED(r) || !linked) return RS_COMPILE_FAILED;
-
+    ComPtr<slang::IComponentType> gpu, cpu;
     for (size_t i = 0; i < req.target_count; ++i) {
+        bool cpp = targets[i].format == SLANG_CPP_SOURCE;
+        auto& linked = cpp ? cpu : gpu;
+        if (!linked) {
+            std::vector<slang::IComponentType*> components{module};
+            std::vector<ComPtr<slang::IComponentType>> renamed;
+            for (auto& ep : entries) {
+                if (!cpp) {
+                    components.push_back(ep);
+                    continue;
+                }
+                // Keep C++ reserved names (including main) and its helper symbols private.
+                std::string name = "redslang_impl_" + std::to_string(renamed.size());
+                auto& impl = renamed.emplace_back();
+                r = ep->renameEntryPoint(name.c_str(), impl.writeRef());
+                if (SLANG_FAILED(r) || !impl) return RS_COMPILE_FAILED;
+                components.push_back(impl);
+            }
+            ComPtr<slang::IComponentType> composite;
+            diag.setNull();
+            r = session->createCompositeComponentType(
+                components.data(), static_cast<SlangInt>(components.size()), composite.writeRef(),
+                diag.writeRef());
+            sink.blob(RS_DIAGNOSTICS, 0, diag);
+            if (SLANG_FAILED(r) || !composite) return RS_COMPILE_FAILED;
+
+            diag.setNull();
+            r = composite->link(linked.writeRef(), diag.writeRef());
+            sink.blob(RS_DIAGNOSTICS, 0, diag);
+            if (SLANG_FAILED(r) || !linked) return RS_COMPILE_FAILED;
+        }
+        CpuTarget target(session, req, sink);
+        slang::ProgramLayout* layout = nullptr;
+        if (cpp || req.reflection || req.targets[i].direct) {
+            diag.setNull();
+            layout = linked->getLayout(static_cast<SlangInt>(i), diag.writeRef());
+            sink.blob(RS_DIAGNOSTICS, 0, diag);
+            if (cpp && !target.prepare(layout)) return RS_COMPILE_FAILED;
+        }
         ComPtr<slang::IBlob> code;
         diag.setNull();
         r = linked->getTargetCode(static_cast<SlangInt>(i), code.writeRef(), diag.writeRef());
         sink.blob(RS_DIAGNOSTICS, 0, diag);
         if (SLANG_FAILED(r) || !code) return RS_COMPILE_FAILED;
-        sink.fn(sink.user, RS_CODE, i, code->getBufferPointer(), code->getBufferSize());
-
-        if (req.reflection || req.targets[i].direct) {
-            diag.setNull();
-            slang::ProgramLayout* layout = linked->getLayout(static_cast<SlangInt>(i), diag.writeRef());
-            sink.blob(RS_DIAGNOSTICS, 0, diag);
-            if (layout && req.targets[i].direct && layout->getEntryPointCount() == 1) {
-                auto entry = layout->getEntryPointByIndex(0);
-                sink.text(RS_ENTRY_POINT, entry->getStage(), entry->getNameOverride());
-            }
-            ComPtr<slang::IBlob> json;
-            if (req.reflection && layout && SLANG_SUCCEEDED(layout->toJson(json.writeRef())) && json) {
-                sink.fn(sink.user, RS_REFLECTION, i, json->getBufferPointer(), json->getBufferSize());
-            }
+        if (layout && req.targets[i].direct && layout->getEntryPointCount() == 1) {
+            auto entry = layout->getEntryPointByIndex(0);
+            sink.text(RS_ENTRY_POINT, entry->getStage(), entry->getNameOverride());
+        }
+        ComPtr<slang::IBlob> json;
+        if ((req.reflection || cpp) && layout) layout->toJson(json.writeRef());
+        if (cpp) {
+            if (!json) return RS_COMPILE_FAILED;
+            target.emit(i, code, json);
+        } else {
+            sink.blob(RS_CODE, i, code);
+            sink.blob(RS_REFLECTION, i, json);
         }
     }
     return RS_OK;
@@ -520,14 +543,20 @@ extern "C" {
 
 const char* rs_slang_version(void) { return REDSLANG_SLANG_BUILD; }
 
-int32_t rs_global_session_create(void** out) {
+int32_t rs_global_session_create(void** out, const char* cpu_prelude) {
     *out = nullptr;
     try {
         SlangGlobalSessionDesc desc;
-        slang::IGlobalSession* global = nullptr;
-        SlangResult r = slang_createGlobalSession2(&desc, &global);
+        ComPtr<slang::IGlobalSession> global;
+        SlangResult r = slang_createGlobalSession2(&desc, global.writeRef());
         if (SLANG_FAILED(r) || !global) return r < 0 ? r : SLANG_FAIL;
-        *out = global;
+        ComPtr<slang::IBlob> prelude;
+        global->getLanguagePrelude(SLANG_SOURCE_LANGUAGE_CPP, prelude.writeRef());
+        if (!prelude || !prelude->getBufferSize()) return SLANG_FAIL;
+        std::string text(static_cast<const char*>(prelude->getBufferPointer()), prelude->getBufferSize());
+        text += cpu_prelude;
+        global->setLanguagePrelude(SLANG_SOURCE_LANGUAGE_CPP, text.c_str());
+        *out = global.detach();
         return SLANG_OK;
     } catch (...) {
         return SLANG_FAIL;

@@ -68,6 +68,7 @@ const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
 
 fn main() {
     println!("cargo:rerun-if-changed=shim/shim.cpp");
+    println!("cargo:rerun-if-changed=shim/cpu.h");
     println!("cargo:rerun-if-env-changed=REDSLANG_SLANG_DIR");
     println!("cargo:rerun-if-env-changed=REDSLANG_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=DOCS_RS");

@@ -88,6 +88,24 @@ fn stdin_to_json_keeps_the_prototype_shape() {
 }
 
 #[test]
+fn cpp_is_text_in_requests_and_files() {
+    let source = r#"[shader("compute")][numthreads(1,1,1)] void main() {}"#;
+    let request = serde_json::json!({"source": source, "target": ["cpp"]});
+    let out = run_with_stdin(&["--request", "-"], &request.to_string());
+    let result = json(&out);
+    assert_eq!(result["ok"], true, "{result}");
+    let entry = &result["reflections"]["cpp"]["cpp"]["entryPoints"][0];
+    assert_eq!(entry["symbol"], "redslang_v1_dispatch_main");
+    let dir = TempDir::new("cpp");
+    let file = run_with_stdin(&["-t", "cpp", "--out-dir", dir.0.to_str().unwrap()], source);
+    assert!(file.status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("shader.cpp")).unwrap(),
+        result["cpp"].as_str().unwrap()
+    );
+}
+
+#[test]
 fn several_targets_in_one_run() {
     let out = run_with_stdin(
         &[

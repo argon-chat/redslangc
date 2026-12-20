@@ -20,11 +20,13 @@ pub enum Target {
     Dxil,
     /// Shader model 5.1 bytecode, compiled from Slang's HLSL on Windows.
     Dxbc,
+    /// C++17 source for CPU compute kernels.
+    Cpp,
 }
 
 impl Target {
     /// Every target, in a stable order.
-    pub const ALL: [Target; 7] = [
+    pub const ALL: [Target; 8] = [
         Target::Hlsl,
         Target::Wgsl,
         Target::Metal,
@@ -32,6 +34,7 @@ impl Target {
         Target::Glsl,
         Target::Dxil,
         Target::Dxbc,
+        Target::Cpp,
     ];
 
     /// Lowercase name, as accepted by [`FromStr`].
@@ -44,6 +47,7 @@ impl Target {
             Target::Glsl => "glsl",
             Target::Dxil => "dxil",
             Target::Dxbc => "dxbc",
+            Target::Cpp => "cpp",
         }
     }
 
@@ -84,6 +88,7 @@ impl Target {
             Target::Metal => 24,
             Target::Spirv => 6,
             Target::Glsl => 2,
+            Target::Cpp => 13,
         }
     }
 }
@@ -107,6 +112,7 @@ impl FromStr for Target {
             "glsl" => Target::Glsl,
             "dxil" => Target::Dxil,
             "dxbc" => Target::Dxbc,
+            "cpp" => Target::Cpp,
             _ => {
                 let names: Vec<_> = Target::ALL.iter().map(|t| t.name()).collect();
                 return Err(format!(

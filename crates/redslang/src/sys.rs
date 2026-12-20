@@ -70,7 +70,10 @@ pub(crate) struct RsRequest {
 
 unsafe extern "C" {
     pub(crate) safe fn rs_slang_version() -> *const c_char;
-    pub(crate) fn rs_global_session_create(out: *mut *mut c_void) -> i32;
+    pub(crate) fn rs_global_session_create(
+        out: *mut *mut c_void,
+        cpu_prelude: *const c_char,
+    ) -> i32;
     pub(crate) fn rs_global_session_release(global: *mut c_void);
     pub(crate) fn rs_compile(
         global: *mut c_void,

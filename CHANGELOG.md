@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0 (2026-12-20)
+
+- `-t cpp` and Rust's `Target::Cpp` compile compute kernels to standalone C++17 with
+  Slang's CPU prelude included. Build one shared library with Zig and dispatch ranges of
+  workgroups through the versioned C ABI. The `cpp` reflection object describes exported
+  symbols, uniform layouts, buffer strides and 2D texture formats. The library also exports
+  its reflection for load-time checks.
+- Unsupported CPU resources and stages produce shader diagnostics with source locations.
+  The Slang build is unchanged.
+
 ## 0.8.0 (2026-12-18)
 
 - The `glsl` target takes a GLSL level as its profile: `glsl:es300` for WebGL 2 and OpenGL ES

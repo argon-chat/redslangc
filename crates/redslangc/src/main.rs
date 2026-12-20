@@ -74,7 +74,7 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     dxc: Option<PathBuf>,
 
-    /// Output target, repeatable: hlsl, wgsl, metal, spirv, glsl, dxil (6.0), dxbc (5.1,
+    /// Output target, repeatable: hlsl, wgsl, metal, spirv, glsl, cpp (compute), dxil (6.0), dxbc (5.1,
     /// Windows). Append `:PROFILE` for a profile, e.g. `hlsl:sm_5_0`. The glsl profile is a
     /// GLSL level: es300 (WebGL 2) or 330 to 460 (OpenGL); plain glsl is Vulkan GLSL. DXIL,
     /// DXBC and the GLSL levels compile one entry point; use --entry to select it.

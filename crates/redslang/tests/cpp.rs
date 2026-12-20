@@ -2,6 +2,8 @@ use std::ffi::{CStr, c_char, c_void};
 use std::fs;
 use std::process::Command;
 use std::ptr;
+use std::sync::Barrier;
+use std::thread;
 use std::time::Instant;
 
 use libloading::Library;
@@ -292,6 +294,62 @@ fn math_and_disjoint_group_ranges() {
         assert_eq!(dispatch(1, 0, 6), 0);
         assert_eq!(dst, reference.map(|x| x * x));
     });
+}
+
+#[test]
+fn concurrent_ranges_match_one_dispatch() {
+    let shader = r#"
+        RWStructuredBuffer<uint> dst;
+        [shader("compute")][numthreads(64,1,1)]
+        void accumulate(uint3 id : SV_DispatchThreadID, uniform uint base) {
+            uint count, stride;
+            dst.GetDimensions(count, stride);
+            uint i = id.x - base;
+            if (i < count) dst[i] += id.x + 1u;
+            else dst[0] = 0xffffffffu;
+        }
+    "#;
+    run(
+        "parallel",
+        Request::new("parallel.slang", shader),
+        |functions| {
+            const WORKERS: usize = 4;
+            const GROUPS: usize = 1021;
+            const LANES: usize = 64;
+            let dispatch = |first: usize, dst: &mut [u32]| {
+                let range = [first as u32, 0, 0, (first + dst.len() / LANES) as u32, 1, 1];
+                let base = (first * LANES) as u32;
+                let globals = Buffer::new(dst);
+                // SAFETY: each call owns its slice and the shader checks the local index against its length.
+                let status = unsafe {
+                    functions[0](
+                        range.as_ptr(),
+                        (&raw const globals).cast(),
+                        (&raw const base).cast(),
+                    )
+                };
+                assert_eq!(status, 0);
+            };
+
+            let mut single = vec![7; WORKERS * GROUPS * LANES];
+            let mut split = single.clone();
+            dispatch(0, &mut single);
+            let start = Barrier::new(WORKERS);
+            thread::scope(|scope| {
+                let start = &start;
+                for (worker, chunk) in split.chunks_mut(GROUPS * LANES).enumerate() {
+                    scope.spawn(move || {
+                        start.wait();
+                        dispatch(worker * GROUPS, chunk);
+                    });
+                }
+            });
+            for (i, (actual, expected)) in split.into_iter().zip(single).enumerate() {
+                assert_eq!(expected, 8 + i as u32, "single dispatch at {i}");
+                assert_eq!(actual, expected, "split dispatch at {i}");
+            }
+        },
+    );
 }
 
 #[test]

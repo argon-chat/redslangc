@@ -13,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using Slang::ComPtr;
@@ -440,6 +441,22 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         session, req.module_name, req.source_name, req.source, req.source_len, diag.writeRef());
     sink.blob(RS_DIAGNOSTICS, 0, diag);
     if (!module) return RS_COMPILE_FAILED;
+
+    std::unordered_map<std::string, std::string> modules;
+    for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i) {
+        auto loaded = session->getLoadedModule(i);
+        // IModule::getName() is the import alias, even with an explicit module declaration.
+        auto decl = loaded->getModuleReflection();
+        const char* name = decl ? decl->getName() : nullptr;
+        if (!name || !*name) continue;
+        const char* path = loaded->getFilePath();
+        auto [first, inserted] = modules.emplace(name, path);
+        if (!inserted) {
+            sink.text(RS_DIAGNOSTICS, 0, std::string(path) + "(1,1): error: module '" + name +
+                "' is declared in both " + first->second + " and " + path + "\n");
+            return RS_COMPILE_FAILED;
+        }
+    }
 
     if (req.declarations) {
         diag.setNull();

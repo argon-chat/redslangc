@@ -808,3 +808,31 @@ fn json_mode_on_a_file_uses_its_path_and_stem() {
     let hlsl = v["hlsl"].as_str().unwrap();
     assert!(hlsl.contains("my-effect.slang\""), "{hlsl}");
 }
+
+#[test]
+fn duplicate_declared_modules_fail_before_linking() {
+    let dir = TempDir::new("duplicate");
+    let a = "module one; public struct S { int x; };";
+    let b = "module one; public struct S { float y; };";
+    std::fs::write(dir.0.join("a.slang"), a).unwrap();
+    std::fs::write(dir.0.join("b.slang"), b).unwrap();
+    for request in [
+        serde_json::json!({"source":"import a; import b;", "import":{"a":a,"b":b}}),
+        serde_json::json!({"source":"import a; import b;", "include":[dir.0]}),
+    ] {
+        let out = run_with_stdin(&["--request", "-"], &request.to_string());
+        assert_eq!(out.status.code(), Some(1));
+        let v = json(&out);
+        let message = v["messages"][0]["message"].as_str().unwrap();
+        assert!(
+            ["one", "a.slang", "b.slang"]
+                .iter()
+                .all(|s| message.contains(s)),
+            "{v}"
+        );
+    }
+    let request = serde_json::json!({"source":"import a.common; import b.common;",
+        "import":{"a.common":"public float x;", "b.common":"public float y;"}});
+    let out = run_with_stdin(&["--request", "-"], &request.to_string());
+    assert!(out.status.success(), "{}", json(&out));
+}

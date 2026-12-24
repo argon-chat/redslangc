@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::Mutex;
@@ -5,7 +6,7 @@ use std::sync::Mutex;
 use crate::diagnostics::Diagnostics;
 use crate::dxc::{Dxc, Fxc};
 use crate::error::Error;
-use crate::fs::{Resolver, Trace};
+use crate::fs::{ModuleCache, Resolver, Trace};
 use crate::gl::{add_reflection, cross_compile};
 use crate::reflection::repair_json;
 use crate::request::{DebugInfo, MatrixLayout, Optimization, Request, Target, TargetSpec};
@@ -78,6 +79,7 @@ impl Output {
 pub struct Compiler {
     global: *mut c_void,
     trace: Trace,
+    cache: Option<ModuleCache>,
 }
 
 impl std::fmt::Debug for Compiler {
@@ -123,6 +125,7 @@ impl Compiler {
         Ok(Compiler {
             global,
             trace: Trace::default(),
+            cache: None,
         })
     }
 
@@ -149,11 +152,20 @@ impl Compiler {
 
     /// Compiles `request` for each of its targets.
     pub fn compile(&mut self, request: &Request) -> Result<Output, Error> {
+        self.run(request, false)
+    }
+
+    /// Compiles with a bounded in-memory import cache for location-independent WGSL requests.
+    pub fn compile_cached(&mut self, request: &Request) -> Result<Output, Error> {
+        self.run(request, ModuleCache::eligible(request))
+    }
+
+    fn run(&mut self, request: &Request, cache: bool) -> Result<Output, Error> {
         self.trace = Trace::default();
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .stack_size(64 * 1024 * 1024)
-                .spawn_scoped(scope, || self.compile_inner(request))
+                .spawn_scoped(scope, || self.compile_inner(request, cache))
                 .map_err(|e| Error::Slang {
                     call: "starting compiler thread",
                     code: -1,
@@ -165,7 +177,7 @@ impl Compiler {
         })
     }
 
-    fn compile_inner(&mut self, request: &Request) -> Result<Output, Error> {
+    fn compile_inner(&mut self, request: &Request, cache: bool) -> Result<Output, Error> {
         if request.targets.is_empty() {
             return Err(Error::InvalidInput("no targets requested".into()));
         }
@@ -240,6 +252,9 @@ impl Compiler {
             strings.interfaces.iter().map(|s| s.as_ptr()).collect();
 
         let mut resolver = Resolver::for_request(request);
+        if cache {
+            resolver.cache = self.cache.as_ref().filter(|c| c.valid(request));
+        }
         let raw = sys::RsRequest {
             source_name: strings.source_name.as_ptr(),
             module_name: strings.module_name.as_ptr(),
@@ -265,6 +280,7 @@ impl Compiler {
             warnings_as_errors: request.warnings_as_errors.into(),
             dynamic_dispatch: request.dynamic_dispatch.is_some().into(),
             declarations: request.declarations.into(),
+            capture_ir: (cache && resolver.cache.is_none()).into(),
             interfaces: interfaces.as_ptr(),
             interface_count: interfaces.len(),
             read: read_callback,
@@ -277,6 +293,8 @@ impl Compiler {
             reflection: vec![None; targets.len()],
             messages: Vec::new(),
             modules: Vec::new(),
+            ir: HashMap::new(),
+            ir_path: None,
             declarations: None,
             entry: None,
         };
@@ -291,6 +309,27 @@ impl Compiler {
             )
         };
 
+        if let Some(previous) = resolver.cache.filter(|_| resolver.hit) {
+            // IR omits locations in diagnostics and Slang makes extra probes when
+            // validating it. Retry from source if this is not the same clean graph.
+            if result == sys::RS_COMPILE_FAILED
+                || (result == sys::RS_OK
+                    && (!collected.diagnostics.is_empty()
+                        || resolver.error.is_some()
+                        || (previous.trace.probed.is_empty() && !resolver.trace.probed.is_empty())
+                        || previous.trace.dependencies != resolver.trace.dependencies))
+            {
+                return self.compile_inner(request, false);
+            }
+            resolver.trace = previous.trace.clone();
+        }
+        let captured =
+            if result == sys::RS_OK && !collected.ir.is_empty() && collected.diagnostics.is_empty()
+            {
+                ModuleCache::capture(request, &resolver, collected.ir)
+            } else {
+                None
+            };
         self.trace = std::mem::take(&mut resolver.trace);
         if let Some(raw) = resolver.error {
             return Err(Error::Compile {
@@ -363,6 +402,9 @@ impl Compiler {
             }
         }
 
+        if captured.is_some() {
+            self.cache = captured;
+        }
         let mut outputs = Vec::with_capacity(request.targets.len());
         for ((spec, code), reflection) in request
             .targets
@@ -474,6 +516,8 @@ struct Collected {
     reflection: Vec<Option<Vec<u8>>>,
     messages: Vec<(usize, String)>,
     modules: Vec<(String, String)>,
+    ir: HashMap<String, Vec<u8>>,
+    ir_path: Option<String>,
     declarations: Option<String>,
     entry: Option<(usize, String)>,
 }
@@ -537,6 +581,17 @@ unsafe extern "C" fn sink_callback(
             .push((index, String::from_utf8_lossy(bytes).into_owned())),
         sys::RS_DECLARATIONS => {
             collected.declarations = Some(String::from_utf8_lossy(bytes).into_owned());
+        }
+        sys::RS_IR_PATH => {
+            collected.ir_path = Some(format!(
+                "{}-module",
+                crate::fs::normalize(&String::from_utf8_lossy(bytes))
+            ));
+        }
+        sys::RS_IR => {
+            if let Some(path) = collected.ir_path.take() {
+                collected.ir.insert(path, bytes.to_vec());
+            }
         }
         sys::RS_MODULE => {
             if let Some((path, name)) = String::from_utf8_lossy(bytes).split_once('\0') {
@@ -631,5 +686,35 @@ impl Strings {
                 .map(|i| c("interface", i))
                 .collect::<Result<_, _>>()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_keeps_checked_modules_and_reuses_them_across_main_sources() {
+        let request = Request::new("glow.slang", include_str!("../tests/fixtures/glow.slang"))
+            .module("sk", include_str!("../tests/fixtures/sk.slang"))
+            .target(Target::Wgsl);
+        let mut compiler = Compiler::new().unwrap();
+        let cold = compiler.compile(&request).unwrap();
+        assert!(compiler.cache.is_none());
+        let first = compiler.compile_cached(&request).unwrap();
+        assert_eq!(cold.targets[0].code, first.targets[0].code);
+        let cache = compiler.cache.as_ref().unwrap();
+        let ir = &cache.ir["sk.slang-module"];
+        assert!(!ir.is_empty());
+        let mut edited = request.clone();
+        edited.source = edited.source.replace("0.001", "0.025");
+        assert!(cache.valid(&edited));
+        let warm = compiler.compile_cached(&edited).unwrap();
+        assert!(compiler.cache.as_ref().unwrap().hits.get() > 0);
+        let uncached = compiler.compile(&edited).unwrap();
+        assert_ne!(cold.targets[0].code, warm.targets[0].code);
+        assert_eq!(warm.targets[0].code, uncached.targets[0].code);
+        assert_eq!(warm.targets[0].reflection, uncached.targets[0].reflection);
+        assert_eq!(warm.diagnostics, uncached.diagnostics);
     }
 }

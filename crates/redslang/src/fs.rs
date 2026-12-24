@@ -2,9 +2,10 @@
 //! disk otherwise (through `std::fs`, which handles non-ASCII paths on every platform).
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 
-use crate::{Diagnostics, Request};
+use crate::{DebugInfo, Diagnostics, Request, Target};
 
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(crate) struct Trace {
@@ -13,7 +14,112 @@ pub(crate) struct Trace {
     pub missing: Vec<(String, &'static str, String, u32)>,
 }
 
-pub(crate) struct Resolver {
+// Keep one checked import graph. A new search result can change resolution even when
+// the bytes of every previously loaded file are unchanged.
+pub(crate) struct ModuleCache {
+    hash: RandomState,
+    key: u64,
+    disk: Vec<(PathBuf, u64)>,
+    binaries: BTreeSet<PathBuf>,
+    pub trace: Trace,
+    pub ir: HashMap<String, Vec<u8>>,
+    #[cfg(test)]
+    pub hits: std::cell::Cell<usize>,
+}
+
+impl ModuleCache {
+    pub fn eligible(request: &Request) -> bool {
+        // Serialized Slang modules lose declaration and #line locations.
+        request.targets.len() == 1
+            && request.targets[0].target == Target::Wgsl
+            && request.debug_info == DebugInfo::None
+            && !request.declarations
+            && request.dynamic_dispatch.is_none()
+            && !request
+                .files
+                .iter()
+                .any(|(path, _)| path.ends_with(".slang-module"))
+    }
+
+    fn key(&self, request: &Request) -> u64 {
+        // Disk searches depend on the importing file. Only a fully virtual graph
+        // without failed source lookups can be shared across different shaders.
+        if self.disk.is_empty() && self.trace.probed.is_empty() {
+            let mut options = request.clone();
+            options.source.clear();
+            options.source_name.clear();
+            options.module_name = None;
+            self.hash.hash_one(options)
+        } else {
+            self.hash.hash_one(request)
+        }
+    }
+
+    pub fn valid(&self, request: &Request) -> bool {
+        self.key == self.key(request)
+            && self
+                .trace
+                .probed
+                .iter()
+                .chain(&self.binaries)
+                .all(|p| !p.is_file())
+            && self.disk.iter().all(|(path, digest)| {
+                std::fs::read(path).is_ok_and(|bytes| self.hash.hash_one(bytes) == *digest)
+            })
+    }
+
+    pub fn capture(
+        request: &Request,
+        resolver: &Resolver,
+        ir: HashMap<String, Vec<u8>>,
+    ) -> Option<Self> {
+        if ir.is_empty() || resolver.disk.keys().any(|p| p.ends_with(".slang-module")) {
+            return None;
+        }
+        let trace = &resolver.trace;
+        let size = resolver.disk.keys().map(String::len).sum::<usize>()
+            + ir.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+            + trace
+                .dependencies
+                .iter()
+                .map(|(k, p)| k.len() + p.as_ref().map_or(0, |p| p.as_os_str().len()))
+                .sum::<usize>()
+            + trace
+                .probed
+                .iter()
+                .chain(&resolver.binaries)
+                .map(|p| p.as_os_str().len())
+                .sum::<usize>();
+        if size > 32 * 1024 * 1024
+            || trace.dependencies.len() + trace.probed.len() + resolver.binaries.len() > 4096
+        {
+            return None;
+        }
+        let hash = RandomState::new();
+        let disk = resolver
+            .disk
+            .iter()
+            .map(|(path, bytes)| (PathBuf::from(path), hash.hash_one(bytes)))
+            .collect();
+        let mut cache = Self {
+            hash,
+            #[cfg(test)]
+            hits: std::cell::Cell::new(0),
+            key: 0,
+            disk,
+            binaries: resolver.binaries.clone(),
+            trace: trace.clone(),
+            ir,
+        };
+        cache.key = cache.key(request);
+        Some(cache)
+    }
+}
+
+pub(crate) struct Resolver<'a> {
+    pub cache: Option<&'a ModuleCache>,
+    pub hit: bool,
+    binaries: BTreeSet<PathBuf>,
     files: HashMap<String, Vec<u8>>,
     disk: HashMap<String, Vec<u8>>,
     roots: Vec<PathBuf>,
@@ -21,13 +127,16 @@ pub(crate) struct Resolver {
     pub(crate) error: Option<String>,
 }
 
-impl Resolver {
+impl Resolver<'_> {
     pub(crate) fn new(files: &[(String, Vec<u8>)]) -> Self {
         Resolver {
             files: files
                 .iter()
                 .map(|(p, b)| (normalize(p), b.clone()))
                 .collect(),
+            cache: None,
+            hit: false,
+            binaries: BTreeSet::new(),
             disk: HashMap::new(),
             roots: Vec::new(),
             trace: Trace::default(),
@@ -52,6 +161,14 @@ impl Resolver {
     /// hides `<name>` in every other directory.
     pub(crate) fn read(&mut self, path: &str) -> Option<&[u8]> {
         let key = normalize(path);
+        if let Some(ir) = self.cache.and_then(|cache| cache.ir.get(&key)) {
+            #[cfg(test)]
+            if let Some(cache) = self.cache {
+                cache.hits.set(cache.hits.get() + 1);
+            }
+            self.hit = true;
+            return Some(ir);
+        }
         let bytes = if let Some(bytes) = self.files.get(&key) {
             self.trace.dependencies.insert((key.clone(), None));
             bytes
@@ -61,7 +178,9 @@ impl Resolver {
             }
             let absolute = std::path::absolute(path).ok()?;
             let Ok(bytes) = std::fs::read(path) else {
-                if !key.ends_with(".slang-module") {
+                if key.ends_with(".slang-module") {
+                    self.binaries.insert(absolute);
+                } else {
                     self.trace.probed.insert(absolute);
                 }
                 return None;

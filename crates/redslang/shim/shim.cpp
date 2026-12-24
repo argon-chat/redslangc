@@ -41,7 +41,9 @@ enum : uint32_t {
     RS_MESSAGE = 3,
     RS_DECLARATIONS = 4,
     RS_ENTRY_POINT = 5,
-    RS_MODULE = 6
+    RS_MODULE = 6,
+    RS_IR_PATH = 7,
+    RS_IR = 8
 };
 enum : int32_t { RS_OK = 0, RS_COMPILE_FAILED = 1, RS_INVALID = 2, RS_SLANG_FAILED = 3 };
 
@@ -78,6 +80,7 @@ struct rs_request {
     uint8_t warnings_as_errors;
     uint8_t dynamic_dispatch;
     uint8_t declarations;
+    uint8_t capture_ir;
     const char* const* interfaces;
     size_t interface_count;
     rs_read_fn read;
@@ -447,6 +450,7 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
     sink.blob(RS_DIAGNOSTICS, 0, diag);
     if (!module) return RS_COMPILE_FAILED;
 
+    const bool capture = req.capture_ir && (!diag || !diag->getBufferSize());
     std::unordered_map<std::string, std::string> modules;
     for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i) {
         auto loaded = session->getLoadedModule(i);
@@ -555,6 +559,19 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         } else {
             sink.blob(RS_CODE, i, code);
             sink.blob(RS_REFLECTION, i, json);
+        }
+    }
+    if (capture) {
+        for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i) {
+            auto imported = session->getLoadedModule(i);
+            if (imported == module) continue;
+            std::string path = imported->getFilePath();
+            if (path.size() < 6 || path.compare(path.size() - 6, 6, ".slang") != 0) continue;
+            ComPtr<ISlangBlob> ir;
+            if (SLANG_SUCCEEDED(imported->serialize(ir.writeRef())) && ir && ir->getBufferSize()) {
+                sink.text(RS_IR_PATH, i, path);
+                sink.blob(RS_IR, i, ir);
+            }
         }
     }
     return RS_OK;

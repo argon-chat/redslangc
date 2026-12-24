@@ -385,7 +385,7 @@ impl FromStr for EntryPoint {
 }
 
 /// One compilation: a source, its in-memory dependencies, targets and options.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Request {
     pub(crate) source_name: String,
     pub(crate) source: String,

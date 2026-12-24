@@ -553,7 +553,11 @@ fn execute(
         None => compiler.insert(Compiler::new().map_err(|e| Failure::compiler(&e))?),
     };
     let json_mode = cli.output.is_none() && cli.out_dir.is_none();
-    let result = compiler.compile(&request);
+    let result = if cli.serve {
+        compiler.compile_cached(&request)
+    } else {
+        compiler.compile(&request)
+    };
 
     if json_mode {
         let (mut value, mut code) = match &result {

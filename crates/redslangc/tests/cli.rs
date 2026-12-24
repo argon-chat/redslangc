@@ -936,7 +936,7 @@ fn empty_and_deep_sources_have_locations_and_leave_server_usable() {
 #[test]
 fn files_and_probes_cover_imports_and_both_include_kinds() {
     use serde_json::json;
-    let dir = TempDir::new("files");
+    let dir = TempDir::new("dependencies");
     let file = dir.0.join("disk.slang");
     std::fs::write(&file, "module disk; public float gain(){return 1;}").unwrap();
     let mut child = server();
@@ -1116,4 +1116,99 @@ IModel pick(bool b) { if (b) return A(); return B(); }
     );
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(json(&out)["messages"][0]["code"], 50102);
+}
+
+fn cold_and_warm(child: &mut std::process::Child, input: &Value) -> Value {
+    let cold = json(&run_with_stdin(&["--request", "-"], &input.to_string()));
+    assert_eq!(request(child, input), cold);
+    assert_eq!(request(child, input), cold);
+    cold
+}
+
+#[test]
+fn cached_imports_track_transitive_files_options_and_diagnostics() {
+    use serde_json::json;
+    let mut child = server();
+    let mut input = json!({
+        "source":"import top;\n[shader(\"fragment\")] float4 main(float4 p:SV_Position):SV_Target {return gain(p);}",
+        "import":{
+            "top":"module top; import mid; public float4 gain(float4 p) {return scale(p);}",
+            "mid":"module mid; import leaf; public float4 scale(float4 p){return p * factor();}",
+            "leaf":"module leaf;\n#include \"factor.h\"\npublic float factor(){return BASE * K;}"
+        },
+        "file":{"factor.h":"#define BASE 0.25"},
+        "define":["K=1"]
+    });
+    let first = cold_and_warm(&mut child, &input);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["dependencies"].as_array().unwrap().len(), 4);
+    input["source-name"] = "effects/tint.slang".into();
+    input["source"] = input["source"]
+        .as_str()
+        .unwrap()
+        .replace("gain(p)", "gain(p).wzyx")
+        .into();
+    let changed = cold_and_warm(&mut child, &input);
+    assert_ne!(first["wgsl"], changed["wgsl"]);
+    input["file"]["factor.h"] = "#define BASE 0.125".into();
+    let included = cold_and_warm(&mut child, &input);
+    assert_ne!(changed["wgsl"], included["wgsl"]);
+    input["define"] = json!(["K=3"]);
+    let defined = cold_and_warm(&mut child, &input);
+    assert_ne!(included["wgsl"], defined["wgsl"]);
+    input["import"]["leaf"] = "module leaf; public float factor(){return 0.625;}".into();
+    let leaf = cold_and_warm(&mut child, &input);
+    assert_ne!(defined["wgsl"], leaf["wgsl"]);
+    assert_eq!(leaf["dependencies"].as_array().unwrap().len(), 3);
+    input["declarations"] = true.into();
+    let declarations = cold_and_warm(&mut child, &input);
+    assert!(declarations["declarations"]["modules"][0]["declarations"][0]["line"].is_number());
+    input["declarations"] = false.into();
+    input["source"] = "module leaf; import top;".into();
+    let duplicate = cold_and_warm(&mut child, &input);
+    assert_eq!(duplicate["ok"], false);
+    assert!(
+        duplicate["messages"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("leaf.slang")
+    );
+    input["source"] = "import top;".into();
+    input["import"]["leaf"] = "module leaf; public float factor(){ int t = 1.5; return t; }".into();
+    let warning = cold_and_warm(&mut child, &input);
+    assert_eq!(warning["messages"][0]["severity"], "warning", "{warning}");
+    input["import"]["leaf"] = "module leaf;\n#include \"absent.h\"".into();
+    let missing = cold_and_warm(&mut child, &input);
+    assert_eq!(missing["missing"][0]["name"], "absent.h");
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn cached_disk_imports_recheck_sources_and_higher_priority_probes() {
+    let dir = TempDir::new("cached");
+    let early = dir.0.join("first");
+    std::fs::create_dir(&early).unwrap();
+    let mut child = server();
+    let input = serde_json::json!({"source":"import lib;\n[shader(\"fragment\")] float4 main():SV_Target {return value();}",
+        "include":[early,dir.0]});
+    std::fs::write(
+        dir.0.join("lib.slang"),
+        "module lib;\n#include \"constants.h\"\npublic float value(){return VALUE;}",
+    )
+    .unwrap();
+    std::fs::write(dir.0.join("constants.h"), "#define VALUE 0.5").unwrap();
+    let cold = cold_and_warm(&mut child, &input);
+    assert_eq!(cold["ok"], true, "{cold}");
+    std::fs::write(dir.0.join("constants.h"), "#define VALUE 0.7").unwrap();
+    let edit = cold_and_warm(&mut child, &input);
+    assert_ne!(cold["wgsl"], edit["wgsl"]);
+    std::fs::write(
+        early.join("lib.slang"),
+        "module lib; public float value(){return 0.3;}",
+    )
+    .unwrap();
+    let shadow = cold_and_warm(&mut child, &input);
+    assert_ne!(edit["wgsl"], shadow["wgsl"]);
+    assert_eq!(shadow["dependencies"].as_array().unwrap().len(), 1);
+    assert!(child.wait_with_output().unwrap().status.success());
 }

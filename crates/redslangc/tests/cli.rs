@@ -1042,3 +1042,28 @@ echo library > "$2"
     assert_eq!(count(), 6);
     assert!(child.wait_with_output().unwrap().status.success());
 }
+
+#[test]
+fn wgsl_interlocked_points_to_the_atomic_operation() {
+    for (op, method) in [("InterlockedAdd", ".add()"), ("InterlockedMax", ".max()")] {
+        let source = format!(
+            "RWStructuredBuffer<uint> b;\n[shader(\"compute\")][numthreads(1,1,1)] void main(){{\n  {op}(b[0],1);\n}}"
+        );
+        let v = json(&run_with_stdin(&["-t", "wgsl"], &source));
+        let m = &v["messages"][0];
+        assert_eq!(m["code"], 36107, "{v}");
+        assert_eq!(m["file"], "shader.slang");
+        assert_eq!(m["line"], 3);
+        assert_eq!(m["column"], 3);
+        let message = m["message"].as_str().unwrap();
+        for part in [
+            op,
+            method,
+            "RWStructuredBuffer<Atomic<uint>>",
+            "groupshared Atomic<uint>",
+        ] {
+            assert!(message.contains(part), "{m}");
+        }
+        assert_ne!(v["messages"][1]["severity"], "note");
+    }
+}

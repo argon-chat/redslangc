@@ -111,7 +111,53 @@ fn parse_items(raw: &str) -> Vec<Diagnostic> {
             open = None;
         }
     }
+    relocate_interlocked(&mut items);
     items
+}
+
+fn relocate_interlocked(items: &mut Vec<Diagnostic>) {
+    let mut i = 0;
+    while i < items.len() {
+        let start = i;
+        i += 1;
+        if items[start].code != Some(36107) || !items[start].message.contains("'wgsl'") {
+            continue;
+        }
+        let end = i + items[i..]
+            .iter()
+            .take_while(|d| d.severity == Severity::Note)
+            .count();
+        let Some((site, name)) = items[i..end].iter().find_map(|note| {
+            let name = note
+                .message
+                .strip_prefix("see using of '")?
+                .split_once('\'')?
+                .0;
+            (name.starts_with("Interlocked") && note.file.is_some()).then_some((note, name))
+        }) else {
+            continue;
+        };
+        let method = match name {
+            "InterlockedAdd" => "add",
+            "InterlockedAnd" => "and",
+            "InterlockedOr" => "or",
+            "InterlockedXor" => "xor",
+            "InterlockedMax" => "max",
+            "InterlockedMin" => "min",
+            "InterlockedExchange" => "exchange",
+            "InterlockedCompareExchange" | "InterlockedCompareStore" => "compareExchange",
+            _ => continue,
+        };
+        items[start] = Diagnostic {
+            severity: Severity::Error,
+            code: Some(36107),
+            message: format!(
+                "{name} is unavailable for WGSL. Use RWStructuredBuffer<Atomic<uint>> or groupshared Atomic<uint> and call .{method}() on the atomic value."
+            ),
+            ..site.clone()
+        };
+        items.drain(i..end);
+    }
 }
 
 fn parse_severity(text: &str) -> Option<Severity> {

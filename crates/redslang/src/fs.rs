@@ -1,38 +1,70 @@
 //! What Slang reads when it resolves `import` and `#include`: in-memory files first, the real
 //! disk otherwise (through `std::fs`, which handles non-ASCII paths on every platform).
 
-use std::collections::{BTreeSet, HashMap};
-use std::hash::{BuildHasher, RandomState};
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 
 use crate::{DebugInfo, Diagnostics, Request, Target};
 
-#[derive(Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Trace {
     pub dependencies: BTreeSet<(String, Option<PathBuf>)>,
     pub probed: BTreeSet<PathBuf>,
     pub missing: Vec<(String, &'static str, String, u32)>,
 }
 
-// Keep one checked import graph. A new search result can change resolution even when
-// the bytes of every previously loaded file are unchanged.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILES: usize = 4096;
+
+#[derive(Default)]
 pub(crate) struct ModuleCache {
     hash: RandomState,
+    graphs: VecDeque<Graph>,
+    #[cfg(test)]
+    pub hits: usize,
+}
+
+pub(crate) struct Graph {
     key: u64,
+    size: usize,
+    memory: u64,
     disk: Vec<(PathBuf, u64)>,
     binaries: BTreeSet<PathBuf>,
-    pub trace: Trace,
-    pub ir: HashMap<String, Vec<u8>>,
-    #[cfg(test)]
-    pub hits: std::cell::Cell<usize>,
+    trace: Trace,
+    ir: HashMap<String, Vec<u8>>,
+}
+
+impl Graph {
+    fn files(&self) -> usize {
+        self.trace.dependencies.len() + self.trace.probed.len() + self.binaries.len()
+    }
+
+    fn valid(&self, hash: &RandomState, resolver: &Resolver) -> bool {
+        self.memory == resolver.digest(hash, &self.trace)
+            && self
+                .trace
+                .probed
+                .iter()
+                .chain(&self.binaries)
+                .all(|p| !p.is_file())
+            && self.disk.iter().all(|(path, digest)| {
+                std::fs::read(path).is_ok_and(|bytes| hash.hash_one(bytes) == *digest)
+            })
+    }
 }
 
 impl ModuleCache {
     pub fn eligible(request: &Request) -> bool {
         // Serialized Slang modules lose declaration and #line locations.
-        request.targets.len() == 1
-            && request.targets[0].target == Target::Wgsl
-            && request.debug_info == DebugInfo::None
+        request.targets.iter().all(|spec| match spec.target {
+            Target::Wgsl => true,
+            Target::Hlsl | Target::Metal | Target::Glsl | Target::Dxil | Target::Dxbc => {
+                !request.line_directives
+            }
+            _ => false,
+        }) && request.debug_info == DebugInfo::None
             && !request.declarations
             && request.dynamic_dispatch.is_none()
             && !request
@@ -41,38 +73,47 @@ impl ModuleCache {
                 .any(|(path, _)| path.ends_with(".slang-module"))
     }
 
-    fn key(&self, request: &Request) -> u64 {
-        // Disk searches depend on the importing file. Only a fully virtual graph
-        // without failed source lookups can be shared across different shaders.
-        if self.disk.is_empty() && self.trace.probed.is_empty() {
-            let mut options = request.clone();
-            options.source.clear();
-            options.source_name.clear();
-            options.module_name = None;
-            self.hash.hash_one(options)
-        } else {
-            self.hash.hash_one(request)
+    pub fn key(&self, request: &Request) -> u64 {
+        // Names affect search and shadowing. Only the files read by a particular
+        // graph need their contents checked. The main shader always loads from source.
+        let mut options = request.clone();
+        options.source.clear();
+        for (_, bytes) in &mut options.files {
+            bytes.clear();
+        }
+        self.hash.hash_one(options)
+    }
+
+    pub fn lookup<'a>(&'a self, key: u64, resolver: &mut Resolver<'a>) {
+        for (index, graph) in self.graphs.iter().enumerate() {
+            if graph.key == key {
+                resolver.candidates.push(Candidate {
+                    index,
+                    graph,
+                    hash: &self.hash,
+                    valid: OnceCell::new(),
+                });
+            }
         }
     }
 
-    pub fn valid(&self, request: &Request) -> bool {
-        self.key == self.key(request)
-            && self
-                .trace
-                .probed
-                .iter()
-                .chain(&self.binaries)
-                .all(|p| !p.is_file())
-            && self.disk.iter().all(|(path, digest)| {
-                std::fs::read(path).is_ok_and(|bytes| self.hash.hash_one(bytes) == *digest)
-            })
+    pub fn promote(&mut self, index: usize) {
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        if index != 0 {
+            let graph = self.graphs.remove(index).unwrap();
+            self.graphs.push_front(graph);
+        }
     }
 
     pub fn capture(
-        request: &Request,
+        &self,
+        key: u64,
         resolver: &Resolver,
         ir: HashMap<String, Vec<u8>>,
-    ) -> Option<Self> {
+    ) -> Option<Graph> {
         if ir.is_empty() || resolver.disk.keys().any(|p| p.ends_with(".slang-module")) {
             return None;
         }
@@ -90,35 +131,54 @@ impl ModuleCache {
                 .chain(&resolver.binaries)
                 .map(|p| p.as_os_str().len())
                 .sum::<usize>();
-        if size > 32 * 1024 * 1024
-            || trace.dependencies.len() + trace.probed.len() + resolver.binaries.len() > 4096
-        {
-            return None;
-        }
-        let hash = RandomState::new();
-        let disk = resolver
-            .disk
-            .iter()
-            .map(|(path, bytes)| (PathBuf::from(path), hash.hash_one(bytes)))
-            .collect();
-        let mut cache = Self {
-            hash,
-            #[cfg(test)]
-            hits: std::cell::Cell::new(0),
-            key: 0,
-            disk,
+        let graph = Graph {
+            key,
+            size,
+            memory: resolver.digest(&self.hash, trace),
+            disk: resolver
+                .disk
+                .iter()
+                .map(|(path, bytes)| (PathBuf::from(path), self.hash.hash_one(bytes)))
+                .collect(),
             binaries: resolver.binaries.clone(),
             trace: trace.clone(),
             ir,
         };
-        cache.key = cache.key(request);
-        Some(cache)
+        (size <= MAX_BYTES && graph.files() <= MAX_FILES).then_some(graph)
+    }
+
+    pub fn insert(&mut self, graph: Graph) {
+        self.graphs.retain(|old| {
+            old.key != graph.key || old.trace.dependencies != graph.trace.dependencies
+        });
+        self.graphs.push_front(graph);
+        let (mut bytes, mut files) = (0, 0);
+        self.graphs.retain(|g| {
+            bytes += g.size;
+            files += g.files();
+            bytes <= MAX_BYTES && files <= MAX_FILES
+        });
+    }
+}
+
+struct Candidate<'a> {
+    index: usize,
+    graph: &'a Graph,
+    hash: &'a RandomState,
+    valid: OnceCell<bool>,
+}
+
+impl Candidate<'_> {
+    fn valid(&self, resolver: &Resolver) -> bool {
+        *self
+            .valid
+            .get_or_init(|| self.graph.valid(self.hash, resolver))
     }
 }
 
 pub(crate) struct Resolver<'a> {
-    pub cache: Option<&'a ModuleCache>,
-    pub hit: bool,
+    candidates: Vec<Candidate<'a>>,
+    served: HashSet<String>,
     binaries: BTreeSet<PathBuf>,
     files: HashMap<String, Vec<u8>>,
     disk: HashMap<String, Vec<u8>>,
@@ -134,8 +194,8 @@ impl Resolver<'_> {
                 .iter()
                 .map(|(p, b)| (normalize(p), b.clone()))
                 .collect(),
-            cache: None,
-            hit: false,
+            candidates: Vec::new(),
+            served: HashSet::new(),
             binaries: BTreeSet::new(),
             disk: HashMap::new(),
             roots: Vec::new(),
@@ -153,6 +213,33 @@ impl Resolver<'_> {
         resolver
     }
 
+    fn digest(&self, hash: &RandomState, trace: &Trace) -> u64 {
+        let mut digest = hash.build_hasher();
+        for (name, path) in &trace.dependencies {
+            if path.is_none() {
+                self.files.get(name).hash(&mut digest);
+            }
+        }
+        digest.finish()
+    }
+
+    pub fn used_ir(&self) -> bool {
+        !self.served.is_empty()
+    }
+
+    pub fn matched_graph(&mut self) -> Option<usize> {
+        let candidate = self.candidates.iter().find(|candidate| {
+            let graph = candidate.graph;
+            graph.trace.dependencies == self.trace.dependencies
+                && graph.ir.len() == self.served.len()
+                && graph.ir.keys().all(|key| self.served.contains(key))
+                && candidate.valid(self)
+        })?;
+        // Slang makes additional source probes to validate serialized modules.
+        self.trace.probed.clone_from(&candidate.graph.trace.probed);
+        Some(candidate.index)
+    }
+
     /// The bytes at `path`; valid until the next call.
     ///
     /// Slang asks for `<dir>/<name>` once per directory it searches: the importer's directory,
@@ -161,12 +248,20 @@ impl Resolver<'_> {
     /// hides `<name>` in every other directory.
     pub(crate) fn read(&mut self, path: &str) -> Option<&[u8]> {
         let key = normalize(path);
-        if let Some(ir) = self.cache.and_then(|cache| cache.ir.get(&key)) {
-            #[cfg(test)]
-            if let Some(cache) = self.cache {
-                cache.hits.set(cache.hits.get() + 1);
+        if let Some(ir) = self.candidates.iter().find_map(|candidate| {
+            candidate
+                .graph
+                .ir
+                .get(&key)
+                .filter(|_| candidate.valid(self))
+        }) {
+            // Slang can use a standalone IR file without reopening its primary source.
+            if let Some(source) = key.strip_suffix("-module") {
+                if self.files.contains_key(source) {
+                    self.trace.dependencies.insert((source.to_owned(), None));
+                }
             }
-            self.hit = true;
+            self.served.insert(key);
             return Some(ir);
         }
         let bytes = if let Some(bytes) = self.files.get(&key) {
@@ -364,6 +459,28 @@ pub(crate) fn normalize(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_evicts_the_least_recently_used_graph() {
+        let graph = |key| Graph {
+            key,
+            size: MAX_BYTES / 2,
+            memory: 0,
+            disk: Vec::new(),
+            binaries: BTreeSet::new(),
+            trace: Trace::default(),
+            ir: HashMap::new(),
+        };
+        let mut cache = ModuleCache::default();
+        cache.insert(graph(1));
+        cache.insert(graph(2));
+        cache.promote(1);
+        cache.insert(graph(3));
+        assert_eq!(
+            cache.graphs.iter().map(|g| g.key).collect::<Vec<_>>(),
+            [3, 1]
+        );
+    }
 
     #[test]
     fn normalizes_separators_and_dots() {

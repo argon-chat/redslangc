@@ -79,7 +79,7 @@ impl Output {
 pub struct Compiler {
     global: *mut c_void,
     trace: Trace,
-    cache: Option<ModuleCache>,
+    cache: ModuleCache,
 }
 
 impl std::fmt::Debug for Compiler {
@@ -103,6 +103,13 @@ impl Drop for Compiler {
 
 static CREATE: Mutex<()> = Mutex::new(());
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheMode {
+    Off,
+    Lookup,
+    Capture,
+}
+
 impl Compiler {
     /// Creates a global session. This sets up Slang's core module and takes around 0.1 s, so
     /// keep the compiler around.
@@ -125,7 +132,7 @@ impl Compiler {
         Ok(Compiler {
             global,
             trace: Trace::default(),
-            cache: None,
+            cache: ModuleCache::default(),
         })
     }
 
@@ -152,15 +159,22 @@ impl Compiler {
 
     /// Compiles `request` for each of its targets.
     pub fn compile(&mut self, request: &Request) -> Result<Output, Error> {
-        self.run(request, false)
+        self.run(request, CacheMode::Off)
     }
 
-    /// Compiles with a bounded in-memory import cache for location-independent WGSL requests.
+    /// Compiles with a bounded in-memory import cache for requests without source locations.
     pub fn compile_cached(&mut self, request: &Request) -> Result<Output, Error> {
-        self.run(request, ModuleCache::eligible(request))
+        self.run(
+            request,
+            if ModuleCache::eligible(request) {
+                CacheMode::Lookup
+            } else {
+                CacheMode::Off
+            },
+        )
     }
 
-    fn run(&mut self, request: &Request, cache: bool) -> Result<Output, Error> {
+    fn run(&mut self, request: &Request, cache: CacheMode) -> Result<Output, Error> {
         self.trace = Trace::default();
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
@@ -177,7 +191,7 @@ impl Compiler {
         })
     }
 
-    fn compile_inner(&mut self, request: &Request, cache: bool) -> Result<Output, Error> {
+    fn compile_inner(&mut self, request: &Request, cache: CacheMode) -> Result<Output, Error> {
         if request.targets.is_empty() {
             return Err(Error::InvalidInput("no targets requested".into()));
         }
@@ -252,8 +266,9 @@ impl Compiler {
             strings.interfaces.iter().map(|s| s.as_ptr()).collect();
 
         let mut resolver = Resolver::for_request(request);
-        if cache {
-            resolver.cache = self.cache.as_ref().filter(|c| c.valid(request));
+        let key = (cache != CacheMode::Off).then(|| self.cache.key(request));
+        if let Some(key) = key.filter(|_| cache == CacheMode::Lookup) {
+            self.cache.lookup(key, &mut resolver);
         }
         let raw = sys::RsRequest {
             source_name: strings.source_name.as_ptr(),
@@ -280,7 +295,7 @@ impl Compiler {
             warnings_as_errors: request.warnings_as_errors.into(),
             dynamic_dispatch: request.dynamic_dispatch.is_some().into(),
             declarations: request.declarations.into(),
-            capture_ir: (cache && resolver.cache.is_none()).into(),
+            capture_ir: key.is_some().into(),
             interfaces: interfaces.as_ptr(),
             interface_count: interfaces.len(),
             read: read_callback,
@@ -309,27 +324,28 @@ impl Compiler {
             )
         };
 
-        if let Some(previous) = resolver.cache.filter(|_| resolver.hit) {
-            // IR omits locations in diagnostics and Slang makes extra probes when
-            // validating it. Retry from source if this is not the same clean graph.
-            if result == sys::RS_COMPILE_FAILED
-                || (result == sys::RS_OK
-                    && (!collected.diagnostics.is_empty()
-                        || resolver.error.is_some()
-                        || (previous.trace.probed.is_empty() && !resolver.trace.probed.is_empty())
-                        || previous.trace.dependencies != resolver.trace.dependencies))
-            {
-                return self.compile_inner(request, false);
+        collected.diagnostics = Diagnostics::without_spirv_opt(collected.diagnostics);
+        // E40100 is a locationless entry-point rename emitted at code generation.
+        let reusable = collected
+            .diagnostics
+            .lines()
+            .all(|line| line.starts_with("warning[E40100]:"));
+        let mut matched = None;
+        let mut captured = None;
+        if resolver.used_ir() {
+            if result == sys::RS_COMPILE_FAILED || (result == sys::RS_OK && !reusable) {
+                return self.compile_inner(request, CacheMode::Off);
             }
-            resolver.trace = previous.trace.clone();
+            if result == sys::RS_OK {
+                matched = resolver.matched_graph();
+                if matched.is_none() {
+                    // A partial hit can mix graphs. Capture the complete source trace once.
+                    return self.compile_inner(request, CacheMode::Capture);
+                }
+            }
+        } else if let Some(key) = key.filter(|_| result == sys::RS_OK && reusable) {
+            captured = self.cache.capture(key, &resolver, collected.ir);
         }
-        let captured =
-            if result == sys::RS_OK && !collected.ir.is_empty() && collected.diagnostics.is_empty()
-            {
-                ModuleCache::capture(request, &resolver, collected.ir)
-            } else {
-                None
-            };
         self.trace = std::mem::take(&mut resolver.trace);
         if let Some(raw) = resolver.error {
             return Err(Error::Compile {
@@ -337,7 +353,6 @@ impl Compiler {
                 declarations: None,
             });
         }
-        collected.diagnostics = Diagnostics::without_spirv_opt(collected.diagnostics);
         if let Some((errors, prefixes)) = &request.dynamic_dispatch {
             let failed = Diagnostics::dispatch_sites(
                 &mut collected.diagnostics,
@@ -402,8 +417,10 @@ impl Compiler {
             }
         }
 
-        if captured.is_some() {
-            self.cache = captured;
+        if let Some(index) = matched {
+            self.cache.promote(index);
+        } else if let Some(graph) = captured {
+            self.cache.insert(graph);
         }
         let mut outputs = Vec::with_capacity(request.targets.len());
         for ((spec, code), reflection) in request
@@ -693,6 +710,153 @@ impl Strings {
 mod tests {
     use super::*;
 
+    fn compare(compiler: &mut Compiler, request: &Request, hit: bool) {
+        let before = compiler.cache.hits;
+        let actual = compiler.compile_cached(request).unwrap();
+        let trace = compiler.trace.clone();
+        let cold = compiler.compile(request).unwrap();
+        assert_eq!(cold.diagnostics, actual.diagnostics);
+        assert_eq!(trace, compiler.trace);
+        assert_eq!(cold.targets.len(), actual.targets.len());
+        for (lhs, rhs) in cold.targets.iter().zip(actual.targets) {
+            assert_eq!(lhs.code, rhs.code, "{}", lhs.spec.target);
+            assert_eq!(lhs.reflection, rhs.reflection);
+        }
+        assert_eq!(
+            compiler.cache.hits - before,
+            usize::from(hit),
+            "{}",
+            request.source
+        );
+    }
+
+    fn shader(imports: &str, expression: &str) -> Request {
+        Request::new(
+            "edited.slang",
+            format!(
+                "{imports}\n[shader(\"fragment\")] float4 main(float4 p:SV_Position):SV_Target {{ return {expression}; }}"
+            ),
+        )
+    }
+
+    #[test]
+    fn alternating_import_graphs_hit_after_edits() {
+        let mut compiler = Compiler::new().unwrap();
+        for i in 0..6 {
+            let (imports, expr) = if i % 2 == 0 {
+                ("import a;", "f(p)")
+            } else {
+                ("import b; import c;", "g(p)*K")
+            };
+            let request = shader(imports, &format!("({expr}) + {i}"))
+                .module("a", "module a; public float4 f(float4 p){return p*0.25;}")
+                .module(
+                    "b",
+                    "module b; import a; public float4 g(float4 p){return f(p)*0.75;}",
+                )
+                .module("c", "module c; public static const float K=0.25;")
+                .module("unused", format!("module unused; // {i}"))
+                .target(Target::Wgsl);
+            compare(&mut compiler, &request, i >= 2);
+        }
+    }
+
+    #[test]
+    fn disk_graphs_follow_source_edits_and_revalidate_searches() {
+        let dir = std::env::temp_dir().join(format!("redslang-graph-{}", std::process::id()));
+        let early = dir.join("first");
+        std::fs::create_dir_all(&early).unwrap();
+        let top = dir.join("top.slang");
+        let leaf = dir.join("leaf.slang");
+        let header = dir.join("value.h");
+        std::fs::write(
+            &top,
+            "module top; import leaf; public float f(){return g();}",
+        )
+        .unwrap();
+        std::fs::write(
+            &leaf,
+            "module leaf;\n#include \"value.h\"\npublic float g(){return K;}",
+        )
+        .unwrap();
+        std::fs::write(&header, "#define K 0.1").unwrap();
+        let mut compiler = Compiler::new().unwrap();
+        let mut check = |i, hit| {
+            let request = shader("import top;", &format!("f() + {i}"))
+                .search_path(&early)
+                .search_path(&dir)
+                .target(Target::Wgsl);
+            compare(&mut compiler, &request, hit);
+        };
+        check(0, false);
+        check(1, true);
+        std::fs::write(&header, "#define K 0.2").unwrap();
+        check(2, false);
+        check(3, true);
+        std::fs::write(&leaf, "module leaf; public float g(){return 0.3;}").unwrap();
+        check(4, false);
+        check(5, true);
+        std::fs::write(
+            &top,
+            "module top; import leaf; public float f(){return g()*2;}",
+        )
+        .unwrap();
+        check(6, false);
+        check(7, true);
+        std::fs::write(
+            early.join("top.slang"),
+            "module top; public float f(){return 0.4;}",
+        )
+        .unwrap();
+        check(8, false);
+        check(9, true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn text_targets_without_line_directives_hit_and_match_source() {
+        let mut compiler = Compiler::new().unwrap();
+        let mut request = shader("import utilities;", "twice(p)")
+            .module(
+                "utilities",
+                "module utilities; public float4 twice(float4 v){return v*2;}",
+            )
+            .target(Target::Hlsl.with_profile("sm_5_0"))
+            .target(Target::Wgsl)
+            .target(Target::Metal)
+            .line_directives(false);
+        compare(&mut compiler, &request, false);
+        request.source = request.source.replace("twice(p)", "twice(p.zyxw)");
+        compare(&mut compiler, &request, true);
+        compare(&mut compiler, &request.clone().line_directives(true), false);
+        request = request.target(Target::Glsl);
+        compare(&mut compiler, &request, false);
+        compare(&mut compiler, &request, true);
+    }
+
+    #[test]
+    fn direct_targets_without_line_directives_hit_and_match_source() {
+        let mut compiler = Compiler::new().unwrap();
+        for (target, available) in [
+            (Target::Dxil, Dxc::load().is_ok()),
+            (Target::Dxbc, Fxc::load().is_ok()),
+        ] {
+            if !available {
+                continue;
+            }
+            let mut request = shader("import utilities;", "twice(p)")
+                .module(
+                    "utilities",
+                    "module utilities; public float4 twice(float4 v){return v*2;}",
+                )
+                .target(target)
+                .line_directives(false);
+            compare(&mut compiler, &request, false);
+            request.source = request.source.replace("twice(p)", "twice(p.zyxw)");
+            compare(&mut compiler, &request, true);
+        }
+    }
+
     #[test]
     fn serve_keeps_checked_modules_and_reuses_them_across_main_sources() {
         let request = Request::new("glow.slang", include_str!("../tests/fixtures/glow.slang"))
@@ -700,17 +864,13 @@ mod tests {
             .target(Target::Wgsl);
         let mut compiler = Compiler::new().unwrap();
         let cold = compiler.compile(&request).unwrap();
-        assert!(compiler.cache.is_none());
+        assert_eq!(compiler.cache.hits, 0);
         let first = compiler.compile_cached(&request).unwrap();
         assert_eq!(cold.targets[0].code, first.targets[0].code);
-        let cache = compiler.cache.as_ref().unwrap();
-        let ir = &cache.ir["sk.slang-module"];
-        assert!(!ir.is_empty());
         let mut edited = request.clone();
         edited.source = edited.source.replace("0.001", "0.025");
-        assert!(cache.valid(&edited));
         let warm = compiler.compile_cached(&edited).unwrap();
-        assert!(compiler.cache.as_ref().unwrap().hits.get() > 0);
+        assert_eq!(compiler.cache.hits, 1);
         let uncached = compiler.compile(&edited).unwrap();
         assert_ne!(cold.targets[0].code, warm.targets[0].code);
         assert_eq!(warm.targets[0].code, uncached.targets[0].code);

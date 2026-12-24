@@ -98,12 +98,15 @@ contains exactly that many bytes of UTF-8 JSON. Read one response from stdout pe
 The optional `"dxc"` string selects the DXC library or directory for that request, overriding
 `--dxc` when using `--request`. Each compile has its own Slang session in a shared global session.
 
-The server keeps one graph of imported modules as Slang IR in memory (up to 32 MiB,
-4,096 file and probe records). This applies to clean WGSL-only compiles without debug info,
-declarations or dispatch reports. Other requests use source so diagnostics, declarations
-and line directives keep their locations. The server checks file contents, search misses
-and compiler options before reuse. A fully in-memory graph can be shared across edits
-to the main shader. Closing the server drops the cache.
+The server keeps imported modules as Slang IR and evicts the least recently used import
+graphs to stay within 32 MiB of data and 4,096 file and probe records. Editing the main
+shader reuses unchanged imports. Each graph tracks its input files and failed searches
+on disk, so editing an include or creating a higher-priority file invalidates the graph.
+
+WGSL can use the cache by default. To cache combinations of HLSL, WGSL, Metal, GLSL,
+DXIL and DXBC, use `--no-line-directives` (`"no-line-directives":true`). Requests for
+declarations, debug information or dynamic dispatch reports use source. The compiler
+also falls back to source for diagnostics that need locations.
 
 A shader error returns the usual JSON with `ok: false`. Bad requests and tool failures return
 `{"ok":false,"error":{"code":2,"message":"..."}}` with exit code 2 or 3. Continue after a bad

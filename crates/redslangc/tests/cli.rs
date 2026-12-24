@@ -1244,3 +1244,18 @@ fn depth_limit_counts_one_logical_directive_at_a_time() {
     }
     assert!(child.wait_with_output().unwrap().status.success());
 }
+
+#[test]
+fn missing_directives_ignore_comments_and_strings() {
+    let mut child = server();
+    for (source, kind) in [
+        ("// __include is handled here\nimport absent;", "import"),
+        ("import /* __include */ \"absent\";", "import"),
+        ("#define LABEL \"__include\"\nimport absent;", "import"),
+        ("__include /* import */\n \"absent.slang\";", "__include"),
+    ] {
+        let v = request(&mut child, &serde_json::json!({"source":source}));
+        assert_eq!(v["missing"][0]["kind"], kind, "{v}");
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+}

@@ -359,11 +359,48 @@ fn is_include(source: &[u8], line: u32, column: Option<u32>) -> bool {
         offset += part.len();
     }
     let end = (offset + column.unwrap_or(1).saturating_sub(1) as usize).min(source.len());
-    let prefix = String::from_utf8_lossy(&source[..end]);
-    let statement = prefix.rsplit([';', '{', '}']).next().unwrap_or_default();
-    statement
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|token| token == "__include")
+    let mut include = false;
+    let mut i = 0;
+    while i < end {
+        if let Some(next) = skip_comment_or_literal(source, i) {
+            i = next;
+        } else if source[i].is_ascii_alphanumeric() || source[i] == b'_' {
+            let start = i;
+            while i < end && (source[i].is_ascii_alphanumeric() || source[i] == b'_') {
+                i += 1;
+            }
+            include = &source[start..i] == b"__include";
+        } else {
+            i += 1;
+        }
+    }
+    include
+}
+
+fn skip_comment_or_literal(bytes: &[u8], mut i: usize) -> Option<usize> {
+    match bytes[i] {
+        b'/' if bytes.get(i + 1) == Some(&b'/') => {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            Some(i)
+        }
+        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+            i += 2;
+            while i + 1 < bytes.len() && &bytes[i..i + 2] != b"*/" {
+                i += 1;
+            }
+            Some(i + 2)
+        }
+        quote @ (b'"' | b'\'') => {
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            Some(i + usize::from(bytes.get(i) == Some(&quote)))
+        }
+        _ => None,
+    }
 }
 
 // Slang recurses both while parsing nested expressions and while walking left-deep trees.
@@ -373,6 +410,10 @@ pub(crate) fn check_depth(path: &str, bytes: &[u8]) -> Option<String> {
     let mut directive = None;
     let mut i = 0;
     while i < bytes.len() {
+        if let Some(next) = skip_comment_or_literal(bytes, i) {
+            i = next;
+            continue;
+        }
         let c = bytes[i];
         match c {
             b'#' if directive.is_none() => {
@@ -383,25 +424,6 @@ pub(crate) fn check_depth(path: &str, bytes: &[u8]) -> Option<String> {
                 let line = bytes[..i].strip_suffix(b"\r").unwrap_or(&bytes[..i]);
                 if !line.ends_with(b"\\") {
                     (depth, operators) = directive.take().unwrap();
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && &bytes[i..i + 2] != b"*/" {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'"' | b'\'' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != c && bytes[i] != b'\n' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
                 }
             }
             b'(' | b'[' | b'{' => {

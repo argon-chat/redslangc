@@ -1,0 +1,118 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 7] Reflect visibility, interfaces, extensions and inheritance
+
+Expose the semantic checker's visibility decision. Let clients query the
+target of an extension and each declared base through getType().
+
+Applied to Slang v2026.23.1.
+
+diff --git a/include/slang-deprecated.h b/include/slang-deprecated.h
+index e45698f..4c51bf5 100644
+--- a/include/slang-deprecated.h
++++ b/include/slang-deprecated.h
+@@ -817,6 +817,7 @@ extern "C"
+         SlangReflectionDecl* parentDecl,
+         unsigned int index);
+     SLANG_API char const* spReflectionDecl_getName(SlangReflectionDecl* decl);
++    SLANG_API char const* spReflectionDecl_getVisibility(SlangReflectionDecl* decl);
+     SLANG_API SlangDeclKind spReflectionDecl_getKind(SlangReflectionDecl* decl);
+     SLANG_API SlangReflectionFunction* spReflectionDecl_castToFunction(SlangReflectionDecl* decl);
+     SLANG_API SlangReflectionVariable* spReflectionDecl_castToVariable(SlangReflectionDecl* decl);
+diff --git a/include/slang.h b/include/slang.h
+index 06d1c08..cd675a1 100644
+--- a/include/slang.h
++++ b/include/slang.h
+@@ -2243,6 +2243,9 @@ public:                                                              \
+         SLANG_DECL_KIND_VARIABLE = 5,
+         SLANG_DECL_KIND_NAMESPACE = 6,
+         SLANG_DECL_KIND_ENUM = 7,
++        SLANG_DECL_KIND_INTERFACE = 8,
++        SLANG_DECL_KIND_EXTENSION = 9,
++        SLANG_DECL_KIND_INHERITANCE = 10,
+     };
+ 
+ #ifndef SLANG_RESOURCE_SHAPE
+@@ -4036,10 +4039,16 @@ struct DeclReflection
+         Variable = SLANG_DECL_KIND_VARIABLE,
+         Namespace = SLANG_DECL_KIND_NAMESPACE,
+         Enum = SLANG_DECL_KIND_ENUM,
++        Interface = SLANG_DECL_KIND_INTERFACE,
++        Extension = SLANG_DECL_KIND_EXTENSION,
++        Inheritance = SLANG_DECL_KIND_INHERITANCE,
+     };
+ 
+     char const* getName() { return spReflectionDecl_getName((SlangReflectionDecl*)this); }
+ 
++    /// Effective visibility, including language and module defaults.
++    char const* getVisibility() { return spReflectionDecl_getVisibility((SlangReflectionDecl*)this); }
++
+     Kind getKind() { return (Kind)spReflectionDecl_getKind((SlangReflectionDecl*)this); }
+ 
+     unsigned int getChildrenCount()
+diff --git a/source/slang/slang-reflection-api.cpp b/source/slang/slang-reflection-api.cpp
+index cd77098..83ca377 100644
+--- a/source/slang/slang-reflection-api.cpp
++++ b/source/slang/slang-reflection-api.cpp
+@@ -4803,6 +4803,19 @@ SLANG_API char const* spReflectionDecl_getName(SlangReflectionDecl* decl)
+     return nullptr;
+ }
+ 
++SLANG_API char const* spReflectionDecl_getVisibility(SlangReflectionDecl* decl)
++{
++    switch (getDeclVisibility((Decl*)decl))
++    {
++    case DeclVisibility::Public:
++        return "public";
++    case DeclVisibility::Private:
++        return "private";
++    default:
++        return "internal";
++    }
++}
++
+ SLANG_API SlangDeclKind spReflectionDecl_getKind(SlangReflectionDecl* decl)
+ {
+     Decl* slangDecl = (Decl*)decl;
+@@ -4834,6 +4847,12 @@ SLANG_API SlangDeclKind spReflectionDecl_getKind(SlangReflectionDecl* decl)
+     {
+         return SLANG_DECL_KIND_ENUM;
+     }
++    else if (as<InterfaceDecl>(slangDecl))
++        return SLANG_DECL_KIND_INTERFACE;
++    else if (as<ExtensionDecl>(slangDecl))
++        return SLANG_DECL_KIND_EXTENSION;
++    else if (as<InheritanceDecl>(slangDecl))
++        return SLANG_DECL_KIND_INHERITANCE;
+     else
+         return SLANG_DECL_KIND_UNSUPPORTED_FOR_REFLECTION;
+ }
+@@ -4880,6 +4899,10 @@ SLANG_API SlangReflectionType* spReflection_getTypeFromDecl(SlangReflectionDecl*
+ 
+     ASTBuilder* builder = getModule(slangDecl)->getLinkage()->getASTBuilder();
+     SLANG_AST_BUILDER_RAII(builder);
++    if (auto ext = as<ExtensionDecl>(slangDecl))
++        return convert(ext->targetType.type);
++    if (auto base = as<InheritanceDecl>(slangDecl))
++        return convert(base->base.type);
+     // TODO: create default substitutions
+     if (auto type = DeclRefType::create(builder, slangDecl->getDefaultDeclRef()))
+     {
+diff --git a/source/slang/slang-session.cpp b/source/slang/slang-session.cpp
+index fc927ca..b4b8e6d 100644
+--- a/source/slang/slang-session.cpp
++++ b/source/slang/slang-session.cpp
+@@ -2243,11 +2243,12 @@ Linkage::getDeclSourceLocation(slang::DeclReflection* inDecl, slang::SourceLocat
+ 
+     Decl* decl = (Decl*)inDecl;
+     SourceManager* sourceManager = getSourceManager();
+-    auto sourceView = sourceManager->findSourceViewRecursively(decl->getNameLoc());
++    auto loc = as<ExtensionDecl>(decl) ? decl->loc : decl->getNameLoc();
++    auto sourceView = sourceManager->findSourceViewRecursively(loc);
+     if (!sourceView)
+         return SLANG_E_NOT_FOUND;
+ 
+-    auto humaneLoc = sourceView->getHumaneLoc(decl->getNameLoc());
++    auto humaneLoc = sourceView->getHumaneLoc(loc);
+     outLocation->filePath = nullptr;
+     if (humaneLoc.pathInfo.hasFoundPath())
+     {

@@ -259,14 +259,23 @@ a build that reads a shader's own declarations without parsing Slang:
 ```
 "declarations": {"modules": [{"name": "shader", "file": "shader.slang", "declarations": [
   {"kind": "struct", "name": "Blur", "file": "shader.slang", "line": 13, "column": 12,
-   "userAttribs": [{"name": "Workgroup", "arguments": [4, 4, 1]}], "conforms": ["IKernel"],
+   "visibility": "public", "conformances": ["IKernel"], "conforms": ["IKernel"],
+   "userAttribs": [{"name": "Workgroup", "arguments": [4, 4, 1]}],
    "children": [{"kind": "variable", "name": "radius", "type": "float", ...}, ...]},
   {"kind": "func", "name": "kernel", "line": 24, "column": 10,
    "children": [{"kind": "variable", "name": "id", "type": "vector<uint,3>", ...}]}]}]}
 ```
 
-A declaration's `kind` is `struct`, `func`, `variable`, `namespace`, `generic`, `enum` or `module`;
-`file`, `line` and `column` point at its name. `userAttribs` are the user-defined attributes, with
+A declaration's `kind` is `struct`, `interface`, `extension`, `func`, `variable`, `namespace`,
+`generic`, `enum` or `module`. Each declaration has its effective `visibility` (`public`,
+`internal` or `private`), including language and module defaults. An extension's `name`
+is the full name of the type it extends. Structs and extensions list the fully qualified
+interfaces declared on them in `conformances`, including an empty array when there are none.
+For example, `extension orbit.Circle : orbit.ITag {}` has `"name": "orbit.Circle"` and
+`"conformances": ["orbit.ITag"]` in the module declaring the extension. A generic declaration
+keeps its `generic` kind and includes the inner struct, interface or extension in `children`.
+
+`file`, `line` and `column` point at the declaration. `userAttribs` are the user-defined attributes, with
 their arguments: integer expressions evaluated, strings, and float literals (Slang does not fold
 a float expression, which reads as `null`). Built-in attributes, whatever name a module gives
 them, are not listed. A

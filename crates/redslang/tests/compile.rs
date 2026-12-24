@@ -662,6 +662,98 @@ fn reflection_says_a_texture_is_a_depth_texture() {
 }
 
 #[test]
+fn declarations_distinguish_direct_conformances_and_extension_owners() {
+    let source = r#"
+        module model;
+        namespace orbit {
+            public interface IShape { float area(); }
+            public interface ITag {}
+            public struct Circle : IShape {
+                private float radius;
+                public float area() { return radius * radius; }
+            }
+            struct Hidden {}
+            interface IValue<T> {}
+            struct Box<T> : IValue<T> {}
+        }
+        extension orbit.Circle : orbit.ITag {}
+        [shader("compute")][numthreads(1,1,1)] void main() {}
+    "#;
+    let request = Request::new("model.slang", source)
+        .declarations(true)
+        .interface("orbit.ITag")
+        .target(Target::Hlsl);
+    let output = Compiler::new().unwrap().compile(&request).unwrap();
+    let json: Value = serde_json::from_str(output.declarations.as_deref().unwrap()).unwrap();
+    let decls = &json["modules"][0]["declarations"];
+    fn named<'a>(list: &'a Value, name: &str) -> &'a Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .unwrap()
+    }
+    let namespace = named(decls, "orbit");
+    assert_eq!(namespace["visibility"], "public");
+    let children = &namespace["children"];
+    let interface = named(children, "IShape");
+    assert_eq!(interface["kind"], "interface");
+    assert_eq!(
+        named(&interface["children"], "area")["visibility"],
+        "public"
+    );
+    assert_eq!(named(children, "Hidden")["visibility"], "internal");
+    let circle = named(children, "Circle");
+    assert_eq!(circle["visibility"], "public");
+    assert_eq!(
+        named(&circle["children"], "radius")["visibility"],
+        "private"
+    );
+    assert_eq!(circle["conformances"], serde_json::json!(["orbit.IShape"]));
+    assert_eq!(circle["conforms"], serde_json::json!(["orbit.ITag"]));
+    let extension = named(decls, "orbit.Circle");
+    assert_eq!(extension["kind"], "extension");
+    assert_eq!(extension["file"], "model.slang");
+    assert!(extension["line"].is_number());
+    let generic = named(children, "Box");
+    assert_eq!(generic["kind"], "generic");
+    assert_eq!(
+        generic["children"][0]["conformances"],
+        serde_json::json!(["orbit.IValue<T>"])
+    );
+    assert_eq!(extension["conformances"], serde_json::json!(["orbit.ITag"]));
+}
+
+#[test]
+fn duplicate_extension_conformances_are_visible_in_both_imports() {
+    let source = r#"import first; import second;
+        [shader("compute")][numthreads(1,1,1)] void main() {}"#;
+    let mut request = Request::new("main.slang", source)
+        .module(
+            "common",
+            "module common; namespace game { public interface ITag {} public struct A {}; }",
+        )
+        .declarations(true)
+        .target(Target::Hlsl);
+    for name in ["first", "second"] {
+        request = request.module(
+            name,
+            format!("module {name}; import common; extension game.A : game.ITag {{}}"),
+        );
+    }
+    let output = Compiler::new().unwrap().compile(&request).unwrap();
+    let json: Value = serde_json::from_str(output.declarations.as_deref().unwrap()).unwrap();
+    let modules = json["modules"].as_array().unwrap();
+    for name in ["first", "second"] {
+        let owner = modules.iter().find(|m| m["name"] == name).unwrap();
+        let extension = &owner["declarations"][0];
+        assert_eq!(extension["kind"], "extension");
+        assert_eq!(extension["name"], "game.A");
+        assert_eq!(extension["conformances"], serde_json::json!(["game.ITag"]));
+    }
+}
+
+#[test]
 fn qualified_names_reach_nested_fields_and_buffer_elements() {
     let source = r#"
         namespace orbit { namespace sim {

@@ -595,6 +595,47 @@ fn declarations_say_where_each_one_is_written() {
 }
 
 #[test]
+fn declarations_list_the_files_a_module_includes() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = "module \"game/api\";\n__include \"part.slang\";\n";
+    let part = "implementing \"game/api\";\nnamespace game { public float val() { return 1; } }\n";
+    let output = compiler
+        .compile(
+            &Request::new("game/api.slang", source)
+                .module_name("game/api")
+                .target(Target::Wgsl)
+                .declarations(true)
+                .file("part.slang", part.as_bytes()),
+        )
+        .unwrap();
+    let json: Value = serde_json::from_str(output.declarations.as_deref().unwrap()).unwrap();
+    let module = json["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "game/api")
+        .expect("the compiled module");
+    let game = module["declarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "game")
+        .expect("the namespace written in the included file");
+    assert_eq!(game["kind"], "namespace");
+    let val = game["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "val")
+        .expect("the function written in the included file");
+    assert_eq!((&val["kind"], &val["visibility"]), (&"func".into(), &"public".into()));
+    assert!(
+        val["file"].as_str().unwrap().ends_with("part.slang"),
+        "{val}"
+    );
+}
+
+#[test]
 fn a_compile_that_fails_after_its_modules_load_keeps_their_declarations() {
     let mut compiler = Compiler::new().unwrap();
     let source = "struct S { Texture2D<float> t; SamplerComparisonState c; };\nConstantBuffer<S> s;\n[shader(\"fragment\")]\nfloat4 main(float4 p : SV_Position) : SV_Target { return s.t.SampleCmp(s.c, p.xy, 0.5); }\n";

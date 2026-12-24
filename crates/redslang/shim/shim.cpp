@@ -270,6 +270,15 @@ private:
         }
     }
 
+    // `__include` adds a container with no name and no location; the included file's declarations
+    // sit below it, so they are listed in its place.
+    bool is_include_container(slang::DeclReflection* decl) {
+        const char* name = decl->getName();
+        if (name && *name) return false;
+        slang::SourceLocation at;
+        return SLANG_FAILED(session_->getDeclSourceLocation(decl, &at)) || !at.filePath;
+    }
+
     void children(slang::DeclReflection* decl) {
         out_ += '[';
         bool first = true;
@@ -283,15 +292,23 @@ private:
                 first = false;
             }
         }
+        list(decl, first);
+        out_ += ']';
+    }
+
+    void list(slang::DeclReflection* decl, bool& first) {
         unsigned count = decl ? decl->getChildrenCount() : 0;
         for (unsigned i = 0; i < count; ++i) {
             slang::DeclReflection* child = decl->getChild(i);
-            if (!child || !kind_name(child->getKind())) continue;
+            if (!child) continue;
+            if (!kind_name(child->getKind())) {
+                if (is_include_container(child)) list(child, first);
+                continue;
+            }
             if (!first) out_ += ',';
             first = false;
             declaration(child);
         }
-        out_ += ']';
     }
 
     template <typename T>

@@ -1067,3 +1067,53 @@ fn wgsl_interlocked_points_to_the_atomic_operation() {
         assert_ne!(v["messages"][1]["severity"], "note");
     }
 }
+
+#[test]
+fn dynamic_dispatch_uses_declared_module_prefix_and_reports_the_call() {
+    let source = r#"import foo;
+[shader("fragment")] float4 main(float4 pos:SV_Position):SV_Target {return run(pos.x > 0);}"#;
+    let module = r#"module "app.impl";
+interface IModel { float eval(); }
+struct A : IModel { float eval() { return 1; } }
+struct B : IModel { float eval() { return 2; } }
+IModel pick(bool b) { if (b) return A(); return B(); }
+public float run(bool b) { return pick(b).eval(); }"#;
+    let mut child = server();
+    let mut input = serde_json::json!({"source":source,"import":{"foo":module}});
+    let off = request(&mut child, &input);
+    assert_eq!(off["ok"], true);
+    assert_eq!(off["messages"], serde_json::json!([]));
+    input["dynamic-dispatch"] = "warn".into();
+    let warn = request(&mut child, &input);
+    assert_eq!(warn["ok"], true);
+    assert_eq!(warn["wgsl"], off["wgsl"]);
+    let site = &warn["messages"][0];
+    assert_eq!(site["severity"], "warning", "{warn}");
+    assert_eq!(site["file"], "foo.slang");
+    assert_eq!(site["line"], 6);
+    assert!(site["column"].as_u64().unwrap() > 0);
+    input["dynamic-dispatch"] = "error".into();
+    input["dynamic-dispatch-prefix"] = serde_json::json!(["else.", "app."]);
+    let error = request(&mut child, &input);
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["messages"][0]["severity"], "error");
+    input["dynamic-dispatch-prefix"] = serde_json::json!(["else."]);
+    assert_eq!(request(&mut child, &input), off);
+    assert!(child.wait_with_output().unwrap().status.success());
+    let direct = r#"interface IModel { float eval(); }
+struct A : IModel { float eval() { return 1; } }
+struct B : IModel { float eval() { return 2; } }
+IModel pick(bool b) { if (b) return A(); return B(); }
+[shader("fragment")] float4 main(float4 pos:SV_Position):SV_Target {return pick(pos.x > 0).eval();}"#;
+    let out = run_with_stdin(
+        &[
+            "--dynamic-dispatch",
+            "error",
+            "--dynamic-dispatch-prefix",
+            "shader",
+        ],
+        direct,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json(&out)["messages"][0]["code"], 50102);
+}

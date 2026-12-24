@@ -66,6 +66,13 @@ to its layout. `reflection` still describes the first target. `--no-reflection` 
 keys null. `diagnostics` holds the compiler text and `messages` the same diagnostics parsed
 into `severity`, `file`, `line`, `column`, `code` and `message`.
 
+Use `--dynamic-dispatch warn` to see where Slang emits runtime dispatch, or
+`--dynamic-dispatch error` to reject it. The default is `off`. Repeat
+`--dynamic-dispatch-prefix app.` to limit reports to modules whose declared names start
+with any listed prefix. The equivalent request keys are `"dynamic-dispatch":"error"` and
+`"dynamic-dispatch-prefix":["app.","lib."]`. The reports include the file, line and column.
+`--warnings-as-errors` also promotes dispatch warnings.
+
 Every shader result, including a failed compile, has three arrays for dependency tracking.
 They are empty for standalone WGSL code generation.
 

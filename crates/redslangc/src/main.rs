@@ -46,7 +46,7 @@ struct Cli {
     /// `module`, `dxc`, `import` and `file` (objects from NAME or PATH to the contents), `target`,
     /// `include`, `define` and `entry` (arrays), `matrix-layout`, `optimization`, `debug`,
     /// `no-line-directives`, `warnings-as-errors`, `wgsl-reflection`, `declarations`, `interface`
-    /// (an array) and `codegen` (the --codegen
+    /// (an array), `dynamic-dispatch`, `dynamic-dispatch-prefix` (an array) and `codegen` (the --codegen
     /// object; `source` may then be left out if it has `wgsl`). -o, --out-dir, --reflection, --reflections and
     /// --no-reflection stay on the command line. For example:
     ///
@@ -58,7 +58,7 @@ struct Cli {
         conflicts_with_all = [
             "input", "targets", "include", "imports", "files", "module", "source_name", "defines",
             "entries", "matrix_layout", "optimization", "debug", "no_line_directives",
-            "warnings_as_errors", "codegen", "wgsl_reflection", "declarations", "interfaces",
+            "warnings_as_errors", "dynamic_dispatch", "dynamic_dispatch_prefix", "codegen", "wgsl_reflection", "declarations", "interfaces",
         ]
     )]
     request: Option<PathBuf>,
@@ -182,6 +182,25 @@ struct Cli {
     /// Treat warnings as errors.
     #[arg(long)]
     warnings_as_errors: bool,
+
+    /// Report runtime dispatch sites as warnings or errors.
+    #[arg(long, value_enum, default_value_t = Dispatch::Off)]
+    dynamic_dispatch: Dispatch,
+
+    /// Limit dynamic dispatch reports to modules with this name prefix, repeatable.
+    #[arg(long, value_name = "PREFIX")]
+    dynamic_dispatch_prefix: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Dispatch {
+    #[default]
+    Off,
+    #[value(alias = "warning")]
+    #[serde(alias = "warning")]
+    Warn,
+    Error,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, Deserialize)]
@@ -258,6 +277,10 @@ struct JsonRequest {
     no_line_directives: bool,
     #[serde(default)]
     warnings_as_errors: bool,
+    #[serde(default)]
+    dynamic_dispatch: Dispatch,
+    #[serde(default)]
+    dynamic_dispatch_prefix: Vec<String>,
     #[serde(default)]
     wgsl_reflection: bool,
     #[serde(default)]
@@ -490,6 +513,12 @@ fn execute(
         .warnings_as_errors(cli.warnings_as_errors)
         .reflection(cli.reflection.is_some() || cli.reflections.is_some() || !cli.no_reflection)
         .declarations(cli.declarations);
+    if !matches!(cli.dynamic_dispatch, Dispatch::Off) {
+        request = request.report_dynamic_dispatch(
+            matches!(cli.dynamic_dispatch, Dispatch::Error),
+            std::mem::take(&mut cli.dynamic_dispatch_prefix),
+        );
+    }
     if let Some(path) = &cli.dxc {
         request = request.dxc(path);
     }
@@ -693,6 +722,8 @@ fn parse_request(
     cli.debug = r.debug.unwrap_or(cli.debug);
     cli.no_line_directives = r.no_line_directives;
     cli.warnings_as_errors = r.warnings_as_errors;
+    cli.dynamic_dispatch = r.dynamic_dispatch;
+    cli.dynamic_dispatch_prefix = r.dynamic_dispatch_prefix;
     cli.wgsl_reflection = r.wgsl_reflection;
     cli.declarations = r.declarations;
     cli.interfaces = r.interface;

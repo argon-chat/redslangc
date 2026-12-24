@@ -42,6 +42,50 @@ impl Diagnostics {
         Diagnostics { raw, items }
     }
 
+    pub(crate) fn dispatch_sites(
+        raw: &mut String,
+        errors: bool,
+        prefixes: &[String],
+        modules: &[(String, String)],
+    ) -> bool {
+        let mut output = String::new();
+        let mut lines = raw.split_inclusive('\n').peekable();
+        let mut failed = false;
+        while let Some(header) = lines.next() {
+            let Some(title) = header.strip_prefix("note[E50102]") else {
+                output.push_str(header);
+                continue;
+            };
+            let mut body = String::new();
+            while lines.peek().is_some_and(|line| {
+                parse_rich_header(line).is_none() && parse_classic(line).is_none()
+            }) {
+                body.push_str(lines.next().unwrap());
+            }
+            if !prefixes.is_empty() {
+                let location = body.lines().find_map(|s| s.trim().strip_prefix("--> "));
+                let Some(file) = location.map(|s| crate::fs::normalize(split_location(s).0)) else {
+                    continue;
+                };
+                if !modules.iter().any(|(path, name)| {
+                    *path == file && prefixes.iter().any(|p| name.starts_with(p))
+                }) {
+                    continue;
+                }
+            }
+            failed |= errors;
+            output.push_str(if errors {
+                "error[E50102]"
+            } else {
+                "warning[E50102]"
+            });
+            output.push_str(title);
+            output.push_str(&body);
+        }
+        *raw = output;
+        failed
+    }
+
     /// Drops the complaints that spirv-opt and the libraries Slang probes for it are missing:
     /// the static build leaves out slang-glslang by design, and SPIR-V is complete without it.
     pub(crate) fn without_spirv_opt(raw: String) -> String {

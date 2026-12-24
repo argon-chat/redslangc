@@ -263,6 +263,7 @@ impl Compiler {
             line_directives: request.line_directives.into(),
             reflection: request.reflection.into(),
             warnings_as_errors: request.warnings_as_errors.into(),
+            dynamic_dispatch: request.dynamic_dispatch.is_some().into(),
             declarations: request.declarations.into(),
             interfaces: interfaces.as_ptr(),
             interface_count: interfaces.len(),
@@ -275,6 +276,7 @@ impl Compiler {
             code: vec![None; targets.len()],
             reflection: vec![None; targets.len()],
             messages: Vec::new(),
+            modules: Vec::new(),
             declarations: None,
             entry: None,
         };
@@ -297,6 +299,20 @@ impl Compiler {
             });
         }
         collected.diagnostics = Diagnostics::without_spirv_opt(collected.diagnostics);
+        if let Some((errors, prefixes)) = &request.dynamic_dispatch {
+            let failed = Diagnostics::dispatch_sites(
+                &mut collected.diagnostics,
+                *errors || request.warnings_as_errors,
+                prefixes,
+                &collected.modules,
+            );
+            if failed && result == sys::RS_OK {
+                return Err(Error::Compile {
+                    diagnostics: Diagnostics::parse(collected.diagnostics),
+                    declarations: collected.declarations,
+                });
+            }
+        }
         match result {
             sys::RS_OK => {}
             sys::RS_COMPILE_FAILED => {
@@ -457,6 +473,7 @@ struct Collected {
     code: Vec<Option<Vec<u8>>>,
     reflection: Vec<Option<Vec<u8>>>,
     messages: Vec<(usize, String)>,
+    modules: Vec<(String, String)>,
     declarations: Option<String>,
     entry: Option<(usize, String)>,
 }
@@ -520,6 +537,13 @@ unsafe extern "C" fn sink_callback(
             .push((index, String::from_utf8_lossy(bytes).into_owned())),
         sys::RS_DECLARATIONS => {
             collected.declarations = Some(String::from_utf8_lossy(bytes).into_owned());
+        }
+        sys::RS_MODULE => {
+            if let Some((path, name)) = String::from_utf8_lossy(bytes).split_once('\0') {
+                collected
+                    .modules
+                    .push((crate::fs::normalize(path), name.to_owned()));
+            }
         }
         sys::RS_ENTRY_POINT => {
             collected.entry = Some((index, String::from_utf8_lossy(bytes).into_owned()));

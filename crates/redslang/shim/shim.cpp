@@ -40,7 +40,8 @@ enum : uint32_t {
     RS_REFLECTION = 2,
     RS_MESSAGE = 3,
     RS_DECLARATIONS = 4,
-    RS_ENTRY_POINT = 5
+    RS_ENTRY_POINT = 5,
+    RS_MODULE = 6
 };
 enum : int32_t { RS_OK = 0, RS_COMPILE_FAILED = 1, RS_INVALID = 2, RS_SLANG_FAILED = 3 };
 
@@ -75,6 +76,7 @@ struct rs_request {
     uint8_t line_directives;
     uint8_t reflection;
     uint8_t warnings_as_errors;
+    uint8_t dynamic_dispatch;
     uint8_t declarations;
     const char* const* interfaces;
     size_t interface_count;
@@ -400,6 +402,9 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
     std::vector<slang::CompilerOptionEntry> options;
     options.push_back(int_option(slang::CompilerOptionName::Optimization, req.optimization));
     options.push_back(int_option(slang::CompilerOptionName::DebugInformation, req.debug_info));
+    if (req.dynamic_dispatch) {
+        options.push_back(int_option(slang::CompilerOptionName::ReportDynamicDispatchSites, 1));
+    }
     if (req.warnings_as_errors) {
         slang::CompilerOptionEntry e;
         e.name = slang::CompilerOptionName::WarningsAsErrors;
@@ -450,6 +455,7 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         const char* name = decl ? decl->getName() : nullptr;
         if (!name || !*name) continue;
         const char* path = loaded->getFilePath();
+        if (req.dynamic_dispatch) sink.text(RS_MODULE, i, std::string(path) + '\0' + name);
         auto [first, inserted] = modules.emplace(name, path);
         if (!inserted) {
             sink.text(RS_DIAGNOSTICS, 0, std::string(path) + "(1,1): error: module '" + name +

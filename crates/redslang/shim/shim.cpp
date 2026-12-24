@@ -283,15 +283,32 @@ private:
                 first = false;
             }
         }
+        list(decl, first);
+        out_ += ']';
+    }
+
+    void list(slang::DeclReflection* decl, bool& first) {
         unsigned count = decl ? decl->getChildrenCount() : 0;
         for (unsigned i = 0; i < count; ++i) {
             slang::DeclReflection* child = decl->getChild(i);
-            if (!child || !kind_name(child->getKind())) continue;
+            if (!child) continue;
+            if (!kind_name(child->getKind())) {
+                if (is_included_file(decl, child)) list(child, first);
+                continue;
+            }
             if (!first) out_ += ',';
             first = false;
             declaration(child);
         }
-        out_ += ']';
+    }
+
+    // `__include` puts a file's declarations in a container of the module, named after the file
+    // and without a source location.
+    bool is_included_file(slang::DeclReflection* parent, slang::DeclReflection* child) {
+        using K = slang::DeclReflection::Kind;
+        slang::SourceLocation at;
+        return parent->getKind() == K::Module && child->getKind() == K::Unsupported &&
+               (SLANG_FAILED(session_->getDeclSourceLocation(child, &at)) || !at.filePath);
     }
 
     template <typename T>

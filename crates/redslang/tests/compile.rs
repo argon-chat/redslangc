@@ -595,6 +595,57 @@ fn declarations_say_where_each_one_is_written() {
 }
 
 #[test]
+fn declarations_list_the_files_a_module_includes() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = "#language slang 2026\nmodule \"game/api\";\n__include \"part.slang\";\n\
+                  public interface IShape { float area(); }\n";
+    let part = "implementing \"game/api\";\n__include \"nested.slang\";\n\
+                namespace game { public float val() { return 1; } }\n";
+    let nested = "implementing \"game/api\";\n\
+                  struct Box : IShape { float side; float area() { return side; } }\n";
+    let user = "import \"game/api\";\nfloat twice() { return game.val() * 2; }\n";
+    let list = |json: &str, module: &str| -> Value {
+        let json: Value = serde_json::from_str(json).unwrap();
+        let modules = json["modules"].as_array().unwrap();
+        let found = modules.iter().find(|m| m["file"].as_str().unwrap().ends_with(module));
+        found.unwrap_or_else(|| panic!("{module}: {json}"))["declarations"].clone()
+    };
+    let check = |declarations: &Value| {
+        let named = |list: &Value, name: &str| -> Value {
+            let mut found = list.as_array().unwrap().iter().filter(|d| d["name"] == name);
+            let one = found.next().unwrap_or_else(|| panic!("no {name}: {declarations}"));
+            assert!(found.next().is_none(), "{name} twice: {declarations}");
+            one.clone()
+        };
+        assert_eq!(declarations.as_array().unwrap().len(), 3, "{declarations}");
+        named(declarations, "IShape");
+        let val = named(&named(declarations, "game")["children"], "val");
+        assert_eq!((&val["visibility"], &val["line"]), (&"public".into(), &3.into()));
+        assert!(val["file"].as_str().unwrap().ends_with("part.slang"), "{val}");
+        let shape = named(declarations, "Box");
+        assert_eq!(shape["visibility"], "internal");
+        assert_eq!(shape["conformances"], serde_json::json!(["IShape"]));
+        assert!(shape["file"].as_str().unwrap().ends_with("nested.slang"), "{shape}");
+        named(&shape["children"], "side");
+    };
+
+    let own = Request::new("game/api.slang", source)
+        .target(Target::Wgsl)
+        .declarations(true)
+        .file("game/part.slang", part)
+        .file("game/nested.slang", nested);
+    check(&list(compiler.compile(&own).unwrap().declarations.as_deref().unwrap(), "api.slang"));
+
+    let imported = Request::new("user.slang", user)
+        .target(Target::Wgsl)
+        .declarations(true)
+        .file("game/api.slang", source)
+        .file("game/part.slang", part)
+        .file("game/nested.slang", nested);
+    check(&list(compiler.compile(&imported).unwrap().declarations.as_deref().unwrap(), "api.slang"));
+}
+
+#[test]
 fn a_compile_that_fails_after_its_modules_load_keeps_their_declarations() {
     let mut compiler = Compiler::new().unwrap();
     let source = "struct S { Texture2D<float> t; SamplerComparisonState c; };\nConstantBuffer<S> s;\n[shader(\"fragment\")]\nfloat4 main(float4 p : SV_Position) : SV_Target { return s.t.SampleCmp(s.c, p.xy, 0.5); }\n";

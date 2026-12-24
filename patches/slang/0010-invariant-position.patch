@@ -1,0 +1,283 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 10] Support invariant vertex position outputs
+
+Accept invariant on SV_Position fields and out parameters. Preserve it
+across output packing and scalarization and emit the target's position
+qualifier independently of Slang's precise arithmetic decoration.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/source/slang/ast/slang-ast-modifier.h b/source/slang/ast/slang-ast-modifier.h
+index facdd9a..6bd3d2b 100644
+--- a/source/slang/ast/slang-ast-modifier.h
++++ b/source/slang/ast/slang-ast-modifier.h
+@@ -743,6 +743,13 @@ class PerVertexModifier : public InterpolationModeModifier
+ };
+ 
+ 
++FIDDLE()
++class InvariantModifier : public Modifier
++{
++    FIDDLE(...)
++};
++
++
+ // HLSL `precise` modifier
+ FIDDLE()
+ class PreciseModifier : public Modifier
+diff --git a/source/slang/emission/slang-emit-glsl.cpp b/source/slang/emission/slang-emit-glsl.cpp
+index 3039443..ef8eb45 100644
+--- a/source/slang/emission/slang-emit-glsl.cpp
++++ b/source/slang/emission/slang-emit-glsl.cpp
+@@ -1272,6 +1272,10 @@ void GLSLSourceEmitter::_maybeEmitGLSLBuiltin(IRGlobalParam* var, UnownedStringS
+         emitType(varType, getName(var));
+         m_writer->emit(";\n\n");
+     }
++    else if (name == "gl_Position" && var->findDecoration<IRInvariantDecoration>())
++    {
++        m_writer->emit("invariant gl_Position;\n");
++    }
+     else if (name == "gl_ClipDistance")
+     {
+         // Is this an output? We do not need to define input.
+diff --git a/source/slang/emission/slang-emit-hlsl.cpp b/source/slang/emission/slang-emit-hlsl.cpp
+index e0810f3..1e301b8 100644
+--- a/source/slang/emission/slang-emit-hlsl.cpp
++++ b/source/slang/emission/slang-emit-hlsl.cpp
+@@ -2404,8 +2404,15 @@ void HLSLSourceEmitter::_emitPrefixTypeAttr(IRAttr* attr)
+     }
+ }
+ 
++void HLSLSourceEmitter::emitSemanticsPrefixImpl(IRInst* inst)
++{
++    if (inst->findDecoration<IRInvariantDecoration>())
++        m_writer->emit("precise ");
++}
++
+ void HLSLSourceEmitter::emitSimpleFuncParamImpl(IRParam* param)
+ {
++    emitSemanticsPrefix(param);
+     auto emitMeshOutputParam = [&]
+     {
+         auto modifier = param->findDecoration<IRMeshOutputDecoration>();
+diff --git a/source/slang/emission/slang-emit-hlsl.h b/source/slang/emission/slang-emit-hlsl.h
+index bcc023f..4dc276f 100644
+--- a/source/slang/emission/slang-emit-hlsl.h
++++ b/source/slang/emission/slang-emit-hlsl.h
+@@ -58,6 +58,7 @@ protected:
+     virtual void emitRateQualifiersAndAddressSpaceImpl(IRRate* rate, AddressSpace addressSpace)
+         SLANG_OVERRIDE;
+     virtual void emitSemanticsImpl(IRInst* inst, bool allowOffsets) SLANG_OVERRIDE;
++    virtual void emitSemanticsPrefixImpl(IRInst* inst) SLANG_OVERRIDE;
+     virtual void emitSimpleFuncParamImpl(IRParam* param) SLANG_OVERRIDE;
+     virtual void emitInterpolationModifiersImpl(
+         IRInst* varInst,
+diff --git a/source/slang/emission/slang-emit-metal.cpp b/source/slang/emission/slang-emit-metal.cpp
+index 9b78d8d..0977cca 100644
+--- a/source/slang/emission/slang-emit-metal.cpp
++++ b/source/slang/emission/slang-emit-metal.cpp
+@@ -1603,6 +1603,8 @@ bool MetalSourceEmitter::maybeEmitSystemSemantic(IRInst* inst)
+         m_writer->emit(" [[");
+         m_writer->emit(sysSemanticDecor->getSemantic());
+         m_writer->emit("]]");
++        if (inst->findDecoration<IRInvariantDecoration>())
++            m_writer->emit(" [[invariant]]");
+         return true;
+     }
+     return false;
+diff --git a/source/slang/emission/slang-emit-spirv.cpp b/source/slang/emission/slang-emit-spirv.cpp
+index d664bce..827e465 100644
+--- a/source/slang/emission/slang-emit-spirv.cpp
++++ b/source/slang/emission/slang-emit-spirv.cpp
+@@ -7849,8 +7849,14 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
+                     auto importDecor = inst->findDecoration<IRImportDecoration>();
+                     if (importDecor->getMangledName() == "gl_FragCoord")
+                         return getBuiltinGlobalVar(inst->getFullType(), SpvBuiltInFragCoord, inst);
+-                    else
+-                        return getBuiltinGlobalVar(inst->getFullType(), SpvBuiltInPosition, inst);
++                    auto position = getBuiltinGlobalVar(inst->getFullType(), SpvBuiltInPosition, inst);
++                    if (inst->findDecoration<IRInvariantDecoration>())
++                        emitOpDecorate(
++                            getSection(SpvLogicalSectionID::Annotations),
++                            nullptr,
++                            position,
++                            SpvDecorationInvariant);
++                    return position;
+                 }
+                 else if (semanticName == "sv_target")
+                 {
+diff --git a/source/slang/emission/slang-emit-wgsl.cpp b/source/slang/emission/slang-emit-wgsl.cpp
+index 7c3370c..02fc262 100644
+--- a/source/slang/emission/slang-emit-wgsl.cpp
++++ b/source/slang/emission/slang-emit-wgsl.cpp
+@@ -327,6 +327,8 @@ bool WGSLSourceEmitter::maybeEmitSystemSemantic(IRInst* inst)
+         m_writer->emit("@builtin(");
+         m_writer->emit(sysSemanticDecor->getSemantic());
+         m_writer->emit(")");
++        if (inst->findDecoration<IRInvariantDecoration>())
++            m_writer->emit(" @invariant");
+         return true;
+     }
+     return false;
+diff --git a/source/slang/ir-passes/slang-ir-glsl-legalize.cpp b/source/slang/ir-passes/slang-ir-glsl-legalize.cpp
+index 8142d08..a67afcd 100644
+--- a/source/slang/ir-passes/slang-ir-glsl-legalize.cpp
++++ b/source/slang/ir-passes/slang-ir-glsl-legalize.cpp
+@@ -1074,6 +1074,10 @@ void createVarLayoutForLegalizedGlobalParam(
+         auto decorParent = paramInfo;
+         if (auto field = as<IRStructField>(decorParent))
+             decorParent = field->getKey();
++        if (kind == LayoutResourceKind::VaryingOutput &&
++            decorParent->findDecoration<IRInvariantDecoration>())
++            builder->addSimpleDecoration<IRInvariantDecoration>(globalParam);
++
+         // A precise output field or parameter remains precise after scalarization.
+         // Keep that qualifier on the resulting output address so the SPIR-V backend
+         // can trace the values stored into it after the original declaration is gone.
+diff --git a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
+index 5c28a4e..1f20bf7 100644
+--- a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
++++ b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
+@@ -3852,6 +3852,8 @@ private:
+             // step 3a
+             auto newKey = builder.createStructKey();
+             flattenNestedStructsTransferKeyDecorations(newKey, oldKey);
++            if (oldKey->findDecoration<IRInvariantDecoration>())
++                builder.addSimpleDecoration<IRInvariantDecoration>(newKey);
+ 
+             auto newField = builder.createStructField(dst, newKey, oldField->getFieldType());
+             copyNameHintAndDebugDecorations(newField, oldField);
+diff --git a/source/slang/ir-passes/slang-ir-lower-out-parameters.cpp b/source/slang/ir-passes/slang-ir-lower-out-parameters.cpp
+index 914f5e7..bdb08c2 100644
+--- a/source/slang/ir-passes/slang-ir-lower-out-parameters.cpp
++++ b/source/slang/ir-passes/slang-ir-lower-out-parameters.cpp
+@@ -142,6 +142,8 @@ List<LoweredOutParamInfo> collectParameterInfo(
+ 
+             // Transfer semantic decorations
+             transferSemanticDecorations(param, fieldKey, builder);
++            if (param->findDecoration<IRInvariantDecoration>())
++                builder.addSimpleDecoration<IRInvariantDecoration>(fieldKey);
+ 
+             // Store field key for layout
+             info.outFieldKey = fieldKey;
+diff --git a/source/slang/ir/slang-ir-insts-stable-names.lua b/source/slang/ir/slang-ir-insts-stable-names.lua
+index 74cf0a5..4d2fb83 100644
+--- a/source/slang/ir/slang-ir-insts-stable-names.lua
++++ b/source/slang/ir/slang-ir-insts-stable-names.lua
+@@ -893,5 +893,6 @@ return {
+ 	["Type.BuiltinGenericType.HLSLStructuredBufferTypeBase.UnsizedStructuredBuffer"] = 917,
+ 	["Type.BuiltinGenericType.HLSLStructuredBufferTypeBase.UnsizedRWStructuredBuffer"] = 918,
+ 	["sizedBufferToUnsizedBuffer"] = 919,
+-	["Type.PtrTypeBase.BorrowInParamBase.ByValueBorrowInParam"] = 920
++	["Type.PtrTypeBase.BorrowInParamBase.ByValueBorrowInParam"] = 920,
++	["Decoration.invariant"] = 921
+ }
+diff --git a/source/slang/ir/slang-ir-insts.lua b/source/slang/ir/slang-ir-insts.lua
+index 7d48ede..a8ed79b 100644
+--- a/source/slang/ir/slang-ir-insts.lua
++++ b/source/slang/ir/slang-ir-insts.lua
+@@ -2028,6 +2028,7 @@ local insts = {
+ 			{ glslFragDepthGreater = { struct_name = "GLSLFragDepthGreaterDecoration" } },
+ 			{ glslFragDepthLess = { struct_name = "GLSLFragDepthLessDecoration" } },
+ 			{ shader64BitIndexing = { struct_name = "Shader64BitIndexingDecoration" } },
++			{ invariant = { struct_name = "InvariantDecoration" } },
+ 			{ precise = { struct_name = "PreciseDecoration" } },
+ 			{ public = { struct_name = "PublicDecoration" } },
+ 			{ hlslExport = { struct_name = "HLSLExportDecoration" } },
+diff --git a/source/slang/lower-to-ir/slang-lower-to-ir.cpp b/source/slang/lower-to-ir/slang-lower-to-ir.cpp
+index 0df6a48..f0ec6d6 100644
+--- a/source/slang/lower-to-ir/slang-lower-to-ir.cpp
++++ b/source/slang/lower-to-ir/slang-lower-to-ir.cpp
+@@ -3241,6 +3241,10 @@ void addVarDecorations(IRGenContext* context, IRInst* inst, Decl* decl)
+             // may not be referenced; adding HLSL export modifier force emits
+             builder->addHLSLExportDecoration(inst);
+         }
++        else if (as<InvariantModifier>(mod))
++        {
++            builder->addSimpleDecoration<IRInvariantDecoration>(inst);
++        }
+         else if (as<PreciseModifier>(mod))
+         {
+             builder->addSimpleDecoration<IRPreciseDecoration>(inst);
+diff --git a/source/slang/parser/slang-parser.cpp b/source/slang/parser/slang-parser.cpp
+index d296fb5..0624d39 100644
+--- a/source/slang/parser/slang-parser.cpp
++++ b/source/slang/parser/slang-parser.cpp
+@@ -11538,6 +11538,7 @@ static const SyntaxParseInfo g_parseSyntaxEntries[] = {
+     _makeParseModifier("linear", getSyntaxClass<HLSLLinearModifier>()),
+     _makeParseModifier("sample", getSyntaxClass<HLSLSampleModifier>()),
+     _makeParseModifier("centroid", getSyntaxClass<HLSLCentroidModifier>()),
++    _makeParseModifier("invariant", getSyntaxClass<InvariantModifier>()),
+     _makeParseModifier("precise", getSyntaxClass<PreciseModifier>()),
+     _makeParseModifier("shared", parseSharedModifier),
+     _makeParseModifier("groupshared", getSyntaxClass<HLSLGroupSharedModifier>()),
+diff --git a/source/slang/semantic-checking/slang-check-modifier.cpp b/source/slang/semantic-checking/slang-check-modifier.cpp
+index 9ffe0b2..3a66d63 100644
+--- a/source/slang/semantic-checking/slang-check-modifier.cpp
++++ b/source/slang/semantic-checking/slang-check-modifier.cpp
+@@ -1654,6 +1654,7 @@ ASTNodeType getModifierConflictGroupKind(ASTNodeType modifierType)
+     case ASTNodeType::RayPayloadWriteSemantic:
+     case ASTNodeType::GloballyCoherentModifier:
+     case ASTNodeType::PreciseModifier:
++    case ASTNodeType::InvariantModifier:
+     case ASTNodeType::IntrinsicOpModifier:
+     case ASTNodeType::InlineModifier:
+     case ASTNodeType::HLSLExportModifier:
+@@ -1843,6 +1844,9 @@ bool isModifierAllowedOnDecl(bool isGLSLInput, ASTNodeType modifierType, Decl* d
+     case ASTNodeType::ExportedModifier:
+         return as<ImportDecl>(decl);
+ 
++    case ASTNodeType::InvariantModifier:
++        return as<ParamDecl>(decl) || (as<VarDecl>(decl) && as<StructDecl>(decl->parentDecl));
++
+     case ASTNodeType::ConstModifier:
+     case ASTNodeType::HLSLStaticModifier:
+     // ConstExprModifier is intentionally allowed on VarDeclBase (in addition to
+@@ -2661,6 +2665,13 @@ void SemanticsVisitor::checkModifiers(ModifiableSyntaxNode* syntaxNode)
+     // install the new list of modifiers on the declaration
+     syntaxNode->modifiers.first = resultModifiers;
+ 
++    if (auto invariant = syntaxNode->findModifier<InvariantModifier>())
++    {
++        auto semantic = syntaxNode->findModifier<HLSLSimpleSemantic>();
++        if (!semantic || !semantic->name.getContent().caseInsensitiveEquals(toSlice("sv_position")))
++            getSink()->diagnose(Diagnostics::InvalidInvariant{.location = invariant->loc});
++    }
++
+     // GLSL offset layout qualifiers are resolved after all other modifiers are checked to ensure
+     // binding layout qualifiers are processed first.
+     if (auto glslOffsetAttribute = syntaxNode->findModifier<GLSLOffsetLayoutAttribute>())
+diff --git a/source/slang/semantic-checking/slang-check-shader.cpp b/source/slang/semantic-checking/slang-check-shader.cpp
+index 4cb7056..5f4f74d 100644
+--- a/source/slang/semantic-checking/slang-check-shader.cpp
++++ b/source/slang/semantic-checking/slang-check-shader.cpp
+@@ -609,6 +609,11 @@ static void validateSystemValueSemantic(
+ 
+     // Check if this decl has a system value semantic to validate
+     auto semantic = decl->findModifier<HLSLSimpleSemantic>();
++    if (auto invariant = decl->findModifier<InvariantModifier>())
++    {
++        if (stage != Stage::Vertex || direction != SemanticDirection::Output)
++            sink->diagnose(Diagnostics::InvalidInvariant{.location = invariant->loc});
++    }
+     if (!semantic)
+         return;
+ 
+diff --git a/source/slang/slang-diagnostics.lua b/source/slang/slang-diagnostics.lua
+index edf9824..e56ffd1 100644
+--- a/source/slang/slang-diagnostics.lua
++++ b/source/slang/slang-diagnostics.lua
+@@ -6577,6 +6577,13 @@ err(
+     span { loc = "location", message = "WGSL has no 'double' type. Use 'float' for 32-bit arithmetic." }
+ )
+ 
++err(
++    "invalid-invariant",
++    56117,
++    "invalid 'invariant' qualifier",
++    span { loc = "location", message = "use 'invariant' on a vertex shader's SV_Position output" }
++)
++
+ -- SPIRV (57001-57007)
+ 
+ warning(

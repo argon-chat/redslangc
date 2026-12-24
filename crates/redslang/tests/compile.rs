@@ -848,3 +848,74 @@ fn wgsl_diagnoses_only_live_doubles_at_the_shader() {
         .compile(&Request::new("dead.slang", dead).target(Target::Wgsl))
         .unwrap();
 }
+
+fn invariant_position(words: &[u32]) -> bool {
+    // OpDecorate <id> Invariant
+    words
+        .windows(3)
+        .any(|w| w[0] == (3 << 16 | 71) && w[2] == 18)
+}
+
+#[test]
+fn invariant_vertex_position_survives_each_backend() {
+    for source in [
+        r#"struct Out { invariant float4 p : SV_Position; };
+[shader("vertex")] Out vs(float4 pos : POSITION) { Out o; o.p = pos; return o; }"#,
+        r#"[shader("vertex")] void vs(float4 pos : POSITION, invariant out float4 p : SV_Position) { p = pos; }"#,
+    ] {
+        let request = Request::new("position.slang", source)
+            .target(Target::Wgsl)
+            .target(Target::Hlsl)
+            .target(Target::Glsl)
+            .target(Target::Metal)
+            .target(Target::Spirv);
+        let output = Compiler::new().unwrap().compile(&request).unwrap();
+        let text = |t| output.get(t).unwrap().text().unwrap();
+        let wgsl = text(Target::Wgsl);
+        validate_wgsl(wgsl);
+        for (target, needle) in [
+            (Target::Hlsl, "precise "),
+            (Target::Wgsl, "@invariant"),
+            (Target::Metal, "[[invariant]]"),
+            (Target::Glsl, "invariant gl_Position;"),
+        ] {
+            assert!(text(target).contains(needle), "{}", text(target));
+        }
+        let words: Vec<_> = output
+            .get(Target::Spirv)
+            .unwrap()
+            .code
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        assert!(invariant_position(&words));
+
+        #[cfg(feature = "codegen")]
+        {
+            use redslang::codegen::{MSL_VERSION, ParseOptions, PipelineLayout, Shader};
+            let shader = Shader::parse(wgsl, &ParseOptions::default()).unwrap();
+            let layout = PipelineLayout::default();
+            assert!(invariant_position(&shader.spirv(&layout, "vs").unwrap()));
+            let (hlsl, _) = shader.hlsl(&layout, "vs", None, false).unwrap();
+            assert!(hlsl.contains("precise "), "{hlsl}");
+            let (msl, _) = shader.msl(&layout, "vs", None, MSL_VERSION).unwrap();
+            assert!(msl.contains("invariant"), "{msl}");
+        }
+    }
+}
+
+#[test]
+fn invariant_requires_a_vertex_position_output() {
+    for source in [
+        r#"struct Invalid { invariant float value; }; [shader("compute")][numthreads(1,1,1)] void main() {}"#,
+        r#"[shader("fragment")] float4 fs(invariant float4 p : SV_Position) : SV_Target { return p; }"#,
+        r#"[shader("vertex")] void vs(invariant out float4 p : TEXCOORD0) { p = 1; }"#,
+    ] {
+        let request = Request::new("invalid.slang", source).target(Target::Wgsl);
+        let Err(Error::Compile { diagnostics, .. }) = Compiler::new().unwrap().compile(&request)
+        else {
+            panic!("accepted {source}");
+        };
+        assert!(diagnostics.items.iter().any(|d| d.code == Some(56117)));
+    }
+}

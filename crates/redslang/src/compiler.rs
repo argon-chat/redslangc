@@ -266,7 +266,11 @@ impl Compiler {
             strings.interfaces.iter().map(|s| s.as_ptr()).collect();
 
         let mut resolver = Resolver::for_request(request);
-        let key = (cache != CacheMode::Off).then(|| self.cache.key(request));
+        let key = if cache == CacheMode::Off {
+            None
+        } else {
+            self.cache.key(request)
+        };
         if let Some(key) = key.filter(|_| cache == CacheMode::Lookup) {
             self.cache.lookup(key, &mut resolver);
         }
@@ -339,7 +343,7 @@ impl Compiler {
             if result == sys::RS_OK {
                 matched = resolver.matched_graph();
                 if matched.is_none() {
-                    // A partial hit can mix graphs. Capture the complete source trace once.
+                    // A partial hit requires a new source trace.
                     return self.compile_inner(request, CacheMode::Capture);
                 }
             }
@@ -704,7 +708,7 @@ impl Strings {
 mod tests {
     use super::*;
 
-    fn compare(compiler: &mut Compiler, request: &Request, hit: bool) {
+    fn compare(compiler: &mut Compiler, request: &Request, hit: bool) -> Output {
         let before = compiler.cache.hits;
         let actual = compiler.compile_cached(request).unwrap();
         let trace = compiler.trace.clone();
@@ -712,7 +716,7 @@ mod tests {
         assert_eq!(cold.diagnostics, actual.diagnostics);
         assert_eq!(trace, compiler.trace);
         assert_eq!(cold.targets.len(), actual.targets.len());
-        for (lhs, rhs) in cold.targets.iter().zip(actual.targets) {
+        for (lhs, rhs) in cold.targets.iter().zip(&actual.targets) {
             assert_eq!(lhs.code, rhs.code, "{}", lhs.spec.target);
             assert_eq!(lhs.reflection, rhs.reflection);
         }
@@ -722,6 +726,7 @@ mod tests {
             "{}",
             request.source
         );
+        actual
     }
 
     fn shader(imports: &str, expression: &str) -> Request {
@@ -731,6 +736,86 @@ mod tests {
                 "{imports}\n[shader(\"fragment\")] float4 main(float4 p:SV_Position):SV_Target {{ return {expression}; }}"
             ),
         )
+    }
+
+    #[test]
+    fn import_order_selects_the_same_leaf_as_a_fresh_compile() {
+        let dir = std::env::temp_dir().join(format!("redslang-order-{}", std::process::id()));
+        let app = dir.join("app");
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        let local = "public float leaf(){return 100;}";
+        let sibling = "public float leaf(){return 1;}";
+        let mid = "import leaf; public float mid(){return leaf();}";
+        std::fs::write(app.join("leaf.slang"), local).unwrap();
+        std::fs::write(lib.join("leaf.slang"), sibling).unwrap();
+        std::fs::write(lib.join("mid.slang"), mid).unwrap();
+        std::fs::write(app.join("pre.slang"), "import leaf;").unwrap();
+        for disk in [false, true] {
+            for reverse in [false, true] {
+                let mut compiler = Compiler::new().unwrap();
+                let mut cases = [
+                    ("import leaf; import mid;", "100.0f"),
+                    ("import mid;", "1.0f"),
+                    ("import mid; import leaf;", "1.0f"),
+                    ("import pre; import mid;", "100.0f"),
+                    ("import mid; import pre;", "1.0f"),
+                ];
+                if reverse {
+                    cases.swap(0, 1);
+                }
+                for round in 0..2 {
+                    for (imports, value) in cases {
+                        let mut request = shader(imports, "mid()").target(Target::Wgsl);
+                        request.source.push_str(&format!("\n// edit {round}"));
+                        if disk {
+                            request.source_name =
+                                app.join("main.slang").to_string_lossy().into_owned();
+                            request = request.search_path(&app).search_path(&lib);
+                        } else {
+                            request = request
+                                .search_path("lib")
+                                .file("leaf.slang", local)
+                                .file("lib/leaf.slang", sibling)
+                                .file("pre.slang", "import leaf;")
+                                .file("lib/mid.slang", mid);
+                        }
+                        let result = compare(&mut compiler, &request, round != 0);
+                        let code = result.targets[0].text().unwrap();
+                        assert!(code.contains(value), "{imports} {code}");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn imported_modules_can_change_which_leaf_loads_first() {
+        let mut compiler = Compiler::new().unwrap();
+        for imports in [
+            "import leaf; import mid;",
+            "import mid;",
+            "import mid; import leaf;",
+            "import leaf; import mid;",
+        ] {
+            let request = shader("import top;", "f()")
+                .file(
+                    "top.slang",
+                    format!("{imports} public float f(){{return mid();}}"),
+                )
+                .file("leaf.slang", "public float leaf(){return 100;}")
+                .file("lib/leaf.slang", "public float leaf(){return 1;}")
+                .file(
+                    "lib/mid.slang",
+                    "import leaf; public float mid(){return leaf();}",
+                )
+                .search_path("lib")
+                .target(Target::Wgsl);
+            compare(&mut compiler, &request, false);
+            compare(&mut compiler, &request, true);
+        }
     }
 
     #[test]
@@ -753,6 +838,38 @@ mod tests {
                 .target(Target::Wgsl);
             compare(&mut compiler, &request, i >= 2);
         }
+    }
+
+    #[test]
+    fn adding_and_removing_a_main_include_updates_probes() {
+        let dir = std::env::temp_dir().join(format!("redslang-probes-{}", std::process::id()));
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(dir.join("config.h"), "#define VALUE 0.25\n").unwrap();
+        std::fs::write(
+            dir.join("a.slang"),
+            "#include \"config.h\"\npublic float f(){return VALUE;}",
+        )
+        .unwrap();
+        let mut compiler = Compiler::new().unwrap();
+        for (include, hit) in [(false, false), (true, false), (false, true)] {
+            let imports = if include {
+                "import a;\n#include \"config.h\""
+            } else {
+                "import a;"
+            };
+            let mut request = shader(imports, "f()")
+                .search_path(&app)
+                .search_path(&dir)
+                .target(Target::Wgsl);
+            request.source_name = app.join("main.slang").to_string_lossy().into_owned();
+            compare(&mut compiler, &request, hit);
+            assert_eq!(
+                compiler.trace.probed.contains(&app.join("config.h")),
+                include
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

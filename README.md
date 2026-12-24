@@ -99,9 +99,12 @@ The optional `"dxc"` string selects the DXC library or directory for that reques
 `--dxc` when using `--request`. Each compile has its own Slang session in a shared global session.
 
 The server keeps imported modules as Slang IR and evicts the least recently used import
-graphs to stay within 32 MiB of data and 4,096 file and probe records. Editing the main
-shader reuses unchanged imports. Each graph tracks its input files and failed searches
-on disk, so editing an include or creating a higher-priority file invalidates the graph.
+graphs to stay within 32 MiB of data and 4,096 file and probe records. Edits to function
+bodies can reuse imports. Import order matters because the first file loaded under a name
+can determine what later modules import. Each graph tracks that order, its input files and
+failed searches on disk. Editing an include or creating a higher-priority file invalidates
+the graph. Main sources with `#define`, `#include` or line continuations and requests with
+non-numeric macro values use source compilation to avoid missing macro-generated imports.
 
 WGSL can use the cache by default. To cache combinations of HLSL, WGSL, Metal, GLSL,
 DXIL and DXBC, use `--no-line-directives` (`"no-line-directives":true`). Requests for

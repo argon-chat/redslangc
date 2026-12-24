@@ -1,7 +1,6 @@
 //! What Slang reads when it resolves `import` and `#include`: in-memory files first, the real
 //! disk otherwise (through `std::fs`, which handles non-ASCII paths on every platform).
 
-use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::path::{Path, PathBuf};
@@ -13,6 +12,73 @@ pub(crate) struct Trace {
     pub dependencies: BTreeSet<(String, Option<PathBuf>)>,
     pub probed: BTreeSet<PathBuf>,
     pub missing: Vec<(String, &'static str, String, u32)>,
+}
+
+// Slang resolves an import name once per session. A module checked after an
+// earlier import can therefore bind a different file than the same module alone.
+fn resolution_context(source: &str) -> Option<String> {
+    if source.contains("\\\n") || source.contains("\\\r") || source.contains('\0') {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut context = Vec::new();
+    let mut statement = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        if let Some(next) = skip_comment_or_literal(bytes, i) {
+            i = next.min(bytes.len());
+            if bytes[start] == b'/' {
+                if statement {
+                    context.push(b' ');
+                }
+                continue;
+            }
+        } else if bytes[i] == b'#' {
+            // Includes can introduce arbitrary macros, and token pasting can
+            // synthesize import declarations invisible to this scan.
+            let line = source[i..].split(['\r', '\n']).next()?;
+            let directive = line[1..].split_ascii_whitespace().next()?;
+            if !matches!(
+                directive,
+                "language"
+                    | "line"
+                    | "if"
+                    | "ifdef"
+                    | "ifndef"
+                    | "else"
+                    | "elif"
+                    | "endif"
+                    | "undef"
+            ) || line.contains("/*")
+                || line.contains("__LINE__")
+                || line.contains("__COUNTER__")
+            {
+                return None;
+            }
+            context.extend_from_slice(line.as_bytes());
+            context.push(b'\n');
+            i += line.len();
+            continue;
+        } else if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            statement |= matches!(
+                &bytes[start..i],
+                b"import" | b"__include" | b"implementing" | b"module"
+            );
+        } else {
+            i += 1;
+        }
+        if statement {
+            context.extend_from_slice(&bytes[start..i]);
+            if bytes[start] == b';' {
+                statement = false;
+            }
+        }
+    }
+    String::from_utf8(context).ok()
 }
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -73,28 +139,30 @@ impl ModuleCache {
                 .any(|(path, _)| path.ends_with(".slang-module"))
     }
 
-    pub fn key(&self, request: &Request) -> u64 {
+    pub fn key(&self, request: &Request) -> Option<u64> {
         // Names affect search and shadowing. Only the files read by a particular
         // graph need their contents checked. The main shader always loads from source.
+        if request
+            .defines
+            .iter()
+            .any(|(_, value)| !value.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
         let mut options = request.clone();
-        options.source.clear();
+        options.source = resolution_context(&request.source)?;
         for (_, bytes) in &mut options.files {
             bytes.clear();
         }
-        self.hash.hash_one(options)
+        Some(self.hash.hash_one(options))
     }
 
     pub fn lookup<'a>(&'a self, key: u64, resolver: &mut Resolver<'a>) {
-        for (index, graph) in self.graphs.iter().enumerate() {
-            if graph.key == key {
-                resolver.candidates.push(Candidate {
-                    index,
-                    graph,
-                    hash: &self.hash,
-                    valid: OnceCell::new(),
-                });
-            }
-        }
+        resolver.graph = self
+            .graphs
+            .iter()
+            .enumerate()
+            .find(|(_, graph)| graph.key == key && graph.valid(&self.hash, resolver));
     }
 
     pub fn promote(&mut self, index: usize) {
@@ -148,9 +216,7 @@ impl ModuleCache {
     }
 
     pub fn insert(&mut self, graph: Graph) {
-        self.graphs.retain(|old| {
-            old.key != graph.key || old.trace.dependencies != graph.trace.dependencies
-        });
+        self.graphs.retain(|old| old.key != graph.key);
         self.graphs.push_front(graph);
         let (mut bytes, mut files) = (0, 0);
         self.graphs.retain(|g| {
@@ -161,23 +227,8 @@ impl ModuleCache {
     }
 }
 
-struct Candidate<'a> {
-    index: usize,
-    graph: &'a Graph,
-    hash: &'a RandomState,
-    valid: OnceCell<bool>,
-}
-
-impl Candidate<'_> {
-    fn valid(&self, resolver: &Resolver) -> bool {
-        *self
-            .valid
-            .get_or_init(|| self.graph.valid(self.hash, resolver))
-    }
-}
-
 pub(crate) struct Resolver<'a> {
-    candidates: Vec<Candidate<'a>>,
+    graph: Option<(usize, &'a Graph)>,
     served: HashSet<String>,
     binaries: BTreeSet<PathBuf>,
     files: HashMap<String, Vec<u8>>,
@@ -194,7 +245,7 @@ impl Resolver<'_> {
                 .iter()
                 .map(|(p, b)| (normalize(p), b.clone()))
                 .collect(),
-            candidates: Vec::new(),
+            graph: None,
             served: HashSet::new(),
             binaries: BTreeSet::new(),
             disk: HashMap::new(),
@@ -228,16 +279,16 @@ impl Resolver<'_> {
     }
 
     pub fn matched_graph(&mut self) -> Option<usize> {
-        let candidate = self.candidates.iter().find(|candidate| {
-            let graph = candidate.graph;
-            graph.trace.dependencies == self.trace.dependencies
-                && graph.ir.len() == self.served.len()
-                && graph.ir.keys().all(|key| self.served.contains(key))
-                && candidate.valid(self)
-        })?;
+        let (index, graph) = self.graph?;
+        if graph.trace.dependencies != self.trace.dependencies
+            || graph.ir.len() != self.served.len()
+            || !graph.ir.keys().all(|key| self.served.contains(key))
+        {
+            return None;
+        }
         // Slang makes additional source probes to validate serialized modules.
-        self.trace.probed.clone_from(&candidate.graph.trace.probed);
-        Some(candidate.index)
+        self.trace.probed.clone_from(&graph.trace.probed);
+        Some(index)
     }
 
     /// The bytes at `path`; valid until the next call.
@@ -248,13 +299,7 @@ impl Resolver<'_> {
     /// hides `<name>` in every other directory.
     pub(crate) fn read(&mut self, path: &str) -> Option<&[u8]> {
         let key = normalize(path);
-        if let Some(ir) = self.candidates.iter().find_map(|candidate| {
-            candidate
-                .graph
-                .ir
-                .get(&key)
-                .filter(|_| candidate.valid(self))
-        }) {
+        if let Some(ir) = self.graph.and_then(|(_, graph)| graph.ir.get(&key)) {
             // Slang can use a standalone IR file without reopening its primary source.
             if let Some(source) = key.strip_suffix("-module") {
                 if self.files.contains_key(source) {
@@ -481,6 +526,42 @@ pub(crate) fn normalize(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_context_ignores_body_edits_and_tracks_lookup_order() {
+        let context = resolution_context("module app; import a; import b; float f(){return 1;}");
+        assert!(context.is_some());
+        assert_eq!(
+            context,
+            resolution_context(
+                "module app; /* import c; */ import a;\nimport b; float f(){return 2;}"
+            )
+        );
+        assert_ne!(
+            context,
+            resolution_context("module app; import b; import a;")
+        );
+        for directive in [
+            "module other;",
+            "__include \"part.slang\";",
+            "implementing app;",
+            "#if 0\nimport a;\n#endif",
+        ] {
+            assert_ne!(resolution_context(directive), resolution_context(""));
+        }
+        assert_ne!(
+            resolution_context("import \"a;b\";"),
+            resolution_context("import \"a;c\";")
+        );
+        assert_eq!(resolution_context("#define LOAD import leaf;\nLOAD"), None);
+        assert_eq!(resolution_context("#include \"macros.h\"\nLOAD"), None);
+        assert_eq!(resolution_context("im\\\nport leaf;"), None);
+        let cache = ModuleCache::default();
+        assert_eq!(
+            cache.key(&Request::new("main.slang", "LOAD").define("LOAD", "import leaf;")),
+            None
+        );
+    }
 
     #[test]
     fn cache_evicts_the_least_recently_used_graph() {

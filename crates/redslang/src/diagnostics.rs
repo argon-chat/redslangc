@@ -1,3 +1,50 @@
+use std::collections::{BTreeMap, HashMap};
+
+type Owners = BTreeMap<(usize, usize), Vec<String>>;
+
+#[derive(Default)]
+pub(crate) struct DispatchModules(HashMap<String, Owners>);
+
+impl DispatchModules {
+    pub fn record(&mut self, line: usize, data: &[u8]) {
+        let data = String::from_utf8_lossy(data);
+        let mut fields = data.split('\0');
+        if let (Some(file), Some(name), Some(column)) = (
+            fields.next(),
+            fields.next(),
+            fields.next().and_then(|s| s.parse().ok()),
+        ) {
+            self.0
+                .entry(crate::fs::normalize(file))
+                .or_default()
+                .entry((line, column))
+                .or_default()
+                .push(name.to_owned());
+        }
+    }
+
+    fn selected(&self, location: &str, prefixes: &[String]) -> bool {
+        let (file, line, column) = split_location(location);
+        let site = (
+            line.unwrap_or_default() as usize,
+            column.unwrap_or_default() as usize,
+        );
+        let Some(declarations) = self.0.get(&crate::fs::normalize(file)) else {
+            return false;
+        };
+        // One header may contribute different declarations to several modules.
+        // If a declaration itself is shared, don't blame an unselected module.
+        declarations
+            .range(..=site)
+            .next_back()
+            .is_some_and(|(_, owners)| {
+                owners
+                    .iter()
+                    .all(|owner| prefixes.iter().any(|p| owner.starts_with(p)))
+            })
+    }
+}
+
 /// How serious a diagnostic is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Severity {
@@ -40,6 +87,44 @@ impl Diagnostics {
     pub fn parse(raw: String) -> Diagnostics {
         let items = parse_items(&raw);
         Diagnostics { raw, items }
+    }
+
+    pub(crate) fn dispatch_sites(
+        raw: &mut String,
+        errors: bool,
+        prefixes: &[String],
+        modules: &DispatchModules,
+    ) -> bool {
+        let mut output = String::new();
+        let mut lines = raw.split_inclusive('\n').peekable();
+        let mut failed = false;
+        while let Some(header) = lines.next() {
+            let Some(title) = header
+                .strip_prefix("note")
+                .filter(|s| s.starts_with("[E50102]") || s.starts_with("[E50103]"))
+            else {
+                output.push_str(header);
+                continue;
+            };
+            let mut body = String::new();
+            while lines.peek().is_some_and(|line| {
+                parse_rich_header(line).is_none() && parse_classic(line).is_none()
+            }) {
+                body.push_str(lines.next().unwrap());
+            }
+            if !prefixes.is_empty() {
+                let location = body.lines().find_map(|s| s.trim().strip_prefix("--> "));
+                if !location.is_some_and(|site| modules.selected(site, prefixes)) {
+                    continue;
+                }
+            }
+            failed |= errors;
+            output.push_str(if errors { "error" } else { "warning" });
+            output.push_str(title);
+            output.push_str(&body);
+        }
+        *raw = output;
+        failed
     }
 
     /// Drops the complaints that spirv-opt and the libraries Slang probes for it are missing:
@@ -111,7 +196,53 @@ fn parse_items(raw: &str) -> Vec<Diagnostic> {
             open = None;
         }
     }
+    relocate_interlocked(&mut items);
     items
+}
+
+fn relocate_interlocked(items: &mut Vec<Diagnostic>) {
+    let mut i = 0;
+    while i < items.len() {
+        let start = i;
+        i += 1;
+        if items[start].code != Some(36107) || !items[start].message.contains("'wgsl'") {
+            continue;
+        }
+        let end = i + items[i..]
+            .iter()
+            .take_while(|d| d.severity == Severity::Note)
+            .count();
+        let Some((site, name)) = items[i..end].iter().find_map(|note| {
+            let name = note
+                .message
+                .strip_prefix("see using of '")?
+                .split_once('\'')?
+                .0;
+            (name.starts_with("Interlocked") && note.file.is_some()).then_some((note, name))
+        }) else {
+            continue;
+        };
+        let method = match name {
+            "InterlockedAdd" => "add",
+            "InterlockedAnd" => "and",
+            "InterlockedOr" => "or",
+            "InterlockedXor" => "xor",
+            "InterlockedMax" => "max",
+            "InterlockedMin" => "min",
+            "InterlockedExchange" => "exchange",
+            "InterlockedCompareExchange" | "InterlockedCompareStore" => "compareExchange",
+            _ => continue,
+        };
+        items[start] = Diagnostic {
+            severity: Severity::Error,
+            code: Some(36107),
+            message: format!(
+                "{name} is unavailable for WGSL. Use RWStructuredBuffer<Atomic<uint>> or groupshared Atomic<uint> and call .{method}() on the atomic value."
+            ),
+            ..site.clone()
+        };
+        items.drain(i..end);
+    }
 }
 
 fn parse_severity(text: &str) -> Option<Severity> {

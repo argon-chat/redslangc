@@ -385,7 +385,7 @@ impl FromStr for EntryPoint {
 }
 
 /// One compilation: a source, its in-memory dependencies, targets and options.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct Request {
     pub(crate) source_name: String,
     pub(crate) source: String,
@@ -401,6 +401,7 @@ pub struct Request {
     pub(crate) line_directives: bool,
     pub(crate) reflection: bool,
     pub(crate) warnings_as_errors: bool,
+    pub(crate) dynamic_dispatch: Option<(bool, Vec<String>)>,
     pub(crate) declarations: bool,
     pub(crate) interfaces: Vec<String>,
     pub(crate) dxc: Option<PathBuf>,
@@ -424,6 +425,7 @@ impl Request {
             line_directives: true,
             reflection: true,
             warnings_as_errors: false,
+            dynamic_dispatch: None,
             declarations: false,
             interfaces: Vec::new(),
             dxc: None,
@@ -517,6 +519,16 @@ impl Request {
     /// Treats every warning as an error.
     pub fn warnings_as_errors(mut self, enabled: bool) -> Self {
         self.warnings_as_errors = enabled;
+        self
+    }
+
+    /// Reports dynamic dispatch as warnings or errors, in all modules when the prefix list is empty.
+    pub fn report_dynamic_dispatch(
+        mut self,
+        as_errors: bool,
+        module_prefixes: Vec<String>,
+    ) -> Self {
+        self.dynamic_dispatch = Some((as_errors, module_prefixes));
         self
     }
 

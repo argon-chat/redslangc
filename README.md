@@ -71,9 +71,55 @@ namespace-qualified `fullName`. For example, `orbit.sim.Particle` has `"name": "
 and `"fullName": "orbit.sim.Particle"`. This includes nested fields, a constant buffer's
 `elementType` and a structured buffer's `resultType`.
 
+Use `--dynamic-dispatch warn` to see where Slang emits runtime dispatch, or
+`--dynamic-dispatch error` to reject it. The default is `off`. Repeat
+`--dynamic-dispatch-prefix app.` to limit reports to modules whose declared names start
+with any listed prefix. The equivalent request keys are `"dynamic-dispatch":"error"` and
+`"dynamic-dispatch-prefix":["app.","lib."]`. The reports include the file, line and column.
+`--warnings-as-errors` also promotes dispatch warnings.
+
+Every shader result, including a failed compile, has three arrays for dependency tracking.
+They are empty for standalone WGSL code generation.
+
+- `dependencies` lists the files read besides the main source, sorted by name and path.
+  An entry such as `{"name":"sk/math.slang","path":null}` uses the requested file name
+  with forward slashes. Files supplied in memory have a null path. A disk file has an
+  absolute path, with the search root omitted from its name.
+- `missing` lists unresolved files, for example
+  `{"name":"shared.h","kind":"#include","file":"shader.slang","line":3}`.
+  The kind is `import`, `__include` or `#include`. Lines start at one.
+- `probed` lists absolute paths of failed disk lookups, excluding `.slang-module` probes.
+  Watch these for higher-priority files that could change resolution.
+
 The exit status is 0 on success, 1 when the shader has errors (the JSON still says why), 2 for
 bad arguments and 3 for everything else. `redslangc --help` lists every option; the matrix layout
 defaults to row-major and can be changed with `--matrix-layout column-major`.
+
+### Persistent mode
+
+Run `redslangc --serve` on its own. Send the same JSON objects as `--request` on stdin.
+In both directions each frame starts with a four-byte unsigned little-endian length and
+contains exactly that many bytes of UTF-8 JSON. Read one response from stdout per request.
+The optional `"dxc"` string selects the DXC library or directory for that request, overriding
+`--dxc` when using `--request`. Each compile has its own Slang session in a shared global session.
+
+The server keeps imported modules as Slang IR and evicts the least recently used import
+graphs to stay within 32 MiB of data and 4,096 file and probe records. Edits to function
+bodies can reuse imports. Import order matters because the first file loaded under a name
+can determine what later modules import. Each graph tracks that order, its input files and
+failed searches on disk. Editing an include or creating a higher-priority file invalidates
+the graph. Main sources with `#define`, `#include` or line continuations and requests with
+non-numeric macro values use source compilation to avoid missing macro-generated imports.
+
+WGSL can use the cache by default. To cache combinations of HLSL, WGSL, Metal, GLSL,
+DXIL and DXBC, use `--no-line-directives` (`"no-line-directives":true`). Requests for
+declarations, debug information or dynamic dispatch reports use source. The compiler
+also falls back to source for diagnostics that need locations.
+
+A shader error returns the usual JSON with `ok: false`. Bad requests and tool failures return
+`{"ok":false,"error":{"code":2,"message":"..."}}` with exit code 2 or 3. Continue after a bad
+request. A Slang exception ends the process after the error response. Restart on a nonzero exit
+or incomplete response. Closing stdin between frames exits successfully. A partial frame is an error.
 
 ## Library
 

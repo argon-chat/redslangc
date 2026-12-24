@@ -1259,3 +1259,30 @@ fn missing_directives_ignore_comments_and_strings() {
     }
     assert!(child.wait_with_output().unwrap().status.success());
 }
+
+#[test]
+fn dispatch_in_a_shared_header_follows_the_active_declaration() {
+    let mut child = server();
+    let mut input = serde_json::json!({
+        "source":"import first; import second;\n[shader(\"fragment\")] float4 main(float4 pos:SV_Position):SV_Target {return run(pos.x > 0) + fixedValue();}",
+        "import":{"first":"module \"app.a\";\n#define STATIC 1\n#include \"shared.h\"","second":"module \"other.b\";\n#include \"shared.h\""},
+        "file":{"shared.h":r#"#ifdef STATIC
+public float fixedValue(){return 1;}
+#else
+interface IModel { float eval(); }
+struct A : IModel { float eval() { return 1; } }
+struct B : IModel { float eval() { return 2; } }
+IModel pick(bool b) { if (b) return A(); return B(); }
+public float run(bool b) { return pick(b).eval(); }
+#endif"#},
+        "dynamic-dispatch":"error", "dynamic-dispatch-prefix":["app."]
+    });
+    let allowed = request(&mut child, &input);
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    input["dynamic-dispatch-prefix"] = serde_json::json!(["other."]);
+    let denied = request(&mut child, &input);
+    assert_eq!(denied["ok"], false, "{denied}");
+    assert_eq!(denied["messages"][0]["file"], "shared.h");
+    assert_eq!(denied["messages"][0]["code"], 50102);
+    assert!(child.wait_with_output().unwrap().status.success());
+}

@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::Mutex;
 
-use crate::diagnostics::Diagnostics;
+use crate::diagnostics::{Diagnostics, DispatchModules};
 use crate::dxc::{Dxc, Fxc};
 use crate::error::Error;
 use crate::fs::{ModuleCache, Resolver, Trace};
@@ -307,7 +307,7 @@ impl Compiler {
             code: vec![None; targets.len()],
             reflection: vec![None; targets.len()],
             messages: Vec::new(),
-            modules: Vec::new(),
+            modules: DispatchModules::default(),
             ir: HashMap::new(),
             ir_path: None,
             declarations: None,
@@ -532,7 +532,7 @@ struct Collected {
     code: Vec<Option<Vec<u8>>>,
     reflection: Vec<Option<Vec<u8>>>,
     messages: Vec<(usize, String)>,
-    modules: Vec<(String, String)>,
+    modules: DispatchModules,
     ir: HashMap<String, Vec<u8>>,
     ir_path: Option<String>,
     declarations: Option<String>,
@@ -610,13 +610,7 @@ unsafe extern "C" fn sink_callback(
                 collected.ir.insert(path, bytes.to_vec());
             }
         }
-        sys::RS_MODULE => {
-            if let Some((path, name)) = String::from_utf8_lossy(bytes).split_once('\0') {
-                collected
-                    .modules
-                    .push((crate::fs::normalize(path), name.to_owned()));
-            }
-        }
+        sys::RS_MODULE => collected.modules.record(index, bytes),
         sys::RS_ENTRY_POINT => {
             collected.entry = Some((index, String::from_utf8_lossy(bytes).into_owned()));
         }

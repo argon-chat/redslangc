@@ -1,3 +1,50 @@
+use std::collections::{BTreeMap, HashMap};
+
+type Owners = BTreeMap<(usize, usize), Vec<String>>;
+
+#[derive(Default)]
+pub(crate) struct DispatchModules(HashMap<String, Owners>);
+
+impl DispatchModules {
+    pub fn record(&mut self, line: usize, data: &[u8]) {
+        let data = String::from_utf8_lossy(data);
+        let mut fields = data.split('\0');
+        if let (Some(file), Some(name), Some(column)) = (
+            fields.next(),
+            fields.next(),
+            fields.next().and_then(|s| s.parse().ok()),
+        ) {
+            self.0
+                .entry(crate::fs::normalize(file))
+                .or_default()
+                .entry((line, column))
+                .or_default()
+                .push(name.to_owned());
+        }
+    }
+
+    fn selected(&self, location: &str, prefixes: &[String]) -> bool {
+        let (file, line, column) = split_location(location);
+        let site = (
+            line.unwrap_or_default() as usize,
+            column.unwrap_or_default() as usize,
+        );
+        let Some(declarations) = self.0.get(&crate::fs::normalize(file)) else {
+            return false;
+        };
+        // One header may contribute different declarations to several modules.
+        // If a declaration itself is shared, don't blame an unselected module.
+        declarations
+            .range(..=site)
+            .next_back()
+            .is_some_and(|(_, owners)| {
+                owners
+                    .iter()
+                    .all(|owner| prefixes.iter().any(|p| owner.starts_with(p)))
+            })
+    }
+}
+
 /// How serious a diagnostic is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Severity {
@@ -46,7 +93,7 @@ impl Diagnostics {
         raw: &mut String,
         errors: bool,
         prefixes: &[String],
-        modules: &[(String, String)],
+        modules: &DispatchModules,
     ) -> bool {
         let mut output = String::new();
         let mut lines = raw.split_inclusive('\n').peekable();
@@ -67,12 +114,7 @@ impl Diagnostics {
             }
             if !prefixes.is_empty() {
                 let location = body.lines().find_map(|s| s.trim().strip_prefix("--> "));
-                let Some(file) = location.map(|s| crate::fs::normalize(split_location(s).0)) else {
-                    continue;
-                };
-                if !modules.iter().any(|(path, name)| {
-                    *path == file && prefixes.iter().any(|p| name.starts_with(p))
-                }) {
+                if !location.is_some_and(|site| modules.selected(site, prefixes)) {
                     continue;
                 }
             }

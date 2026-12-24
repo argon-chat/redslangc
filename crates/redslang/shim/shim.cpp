@@ -14,7 +14,6 @@
 #include <exception>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 using Slang::ComPtr;
@@ -462,7 +461,10 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         const char* path = loaded->getFilePath();
         if (req.dynamic_dispatch) {
             // __include adds a locationless container with the file's declarations below it.
-            std::unordered_set<std::string> files{path};
+            auto record = [&](const char* file, size_t line, size_t column) {
+                sink.text(RS_MODULE, line, std::string(file) + '\0' + name + '\0' + std::to_string(column));
+            };
+            record(path, 0, 0);
             std::vector<slang::DeclReflection*> work{decl};
             while (!work.empty()) {
                 auto parent = work.back();
@@ -470,12 +472,13 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
                 for (unsigned j = 0; j < parent->getChildrenCount(); ++j) {
                     auto child = parent->getChild(j);
                     slang::SourceLocation at;
-                    if (SLANG_SUCCEEDED(session->getDeclSourceLocation(child, &at)) && at.filePath)
-                        files.insert(at.filePath);
+                    if (SLANG_SUCCEEDED(session->getDeclSourceLocation(child, &at)) &&
+                        at.filePath && at.line > 0 && at.column > 0) {
+                        record(at.filePath, at.line, at.column);
+                    }
                     if (child->getChildrenCount()) work.push_back(child);
                 }
             }
-            for (const auto& file : files) sink.text(RS_MODULE, i, file + '\0' + name);
         }
         auto [first, inserted] = modules.emplace(name, path);
         if (!inserted) {

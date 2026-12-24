@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.2 (2026-12-24)
+
+- `redslangc --serve` uses its import cache for requests with `declarations` or
+  `dynamic-dispatch`. A dispatch site is still reported from source, with its location.
+- Responses of `--serve` have a `cache` field: `hit`, `miss`, or `skipped` with the reason. Rust
+  callers read the same from `Compiler::cache_use`.
+
 ## 0.10.1 (2026-12-24)
 
 - `--declarations` lists what the files a module `__include`s declare, under that module and each

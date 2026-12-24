@@ -79,6 +79,7 @@ impl Output {
 pub struct Compiler {
     global: *mut c_void,
     trace: Trace,
+    cache_use: CacheUse,
     cache: ModuleCache,
 }
 
@@ -101,7 +102,22 @@ impl Drop for Compiler {
     }
 }
 
+/// What the import cache did for the last compile.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheUse {
+    /// Every import came from the cache.
+    Hit,
+    /// The imports were compiled from source and kept for the next request.
+    Miss,
+    /// The imports were compiled from source and not kept, for this reason.
+    Skipped(&'static str),
+}
+
 static CREATE: Mutex<()> = Mutex::new(());
+
+const UNCACHED: &str = "the cache was not requested";
+const DIAGNOSTICS: &str = "diagnostics need source locations";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CacheMode {
@@ -132,6 +148,7 @@ impl Compiler {
         Ok(Compiler {
             global,
             trace: Trace::default(),
+            cache_use: CacheUse::Skipped(UNCACHED),
             cache: ModuleCache::default(),
         })
     }
@@ -164,18 +181,31 @@ impl Compiler {
 
     /// Compiles with a bounded in-memory import cache for requests without source locations.
     pub fn compile_cached(&mut self, request: &Request) -> Result<Output, Error> {
-        self.run(
-            request,
-            if ModuleCache::eligible(request) {
-                CacheMode::Lookup
-            } else {
-                CacheMode::Off
-            },
-        )
+        let refusal = ModuleCache::refusal(request);
+        let mode = if refusal.is_none() {
+            CacheMode::Lookup
+        } else {
+            CacheMode::Off
+        };
+        let result = self.run(request, mode);
+        if let Some(reason) = refusal {
+            self.cache_use = CacheUse::Skipped(reason);
+        }
+        result
+    }
+
+    /// What the import cache did for the last [`compile_cached`](Compiler::compile_cached).
+    pub fn cache_use(&self) -> CacheUse {
+        self.cache_use
     }
 
     fn run(&mut self, request: &Request, cache: CacheMode) -> Result<Output, Error> {
         self.trace = Trace::default();
+        self.cache_use = CacheUse::Skipped(if cache == CacheMode::Off {
+            UNCACHED
+        } else {
+            "the request was not compiled"
+        });
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .stack_size(64 * 1024 * 1024)
@@ -269,7 +299,13 @@ impl Compiler {
         let key = if cache == CacheMode::Off {
             None
         } else {
-            self.cache.key(request)
+            match self.cache.key(request) {
+                Ok(key) => Some(key),
+                Err(reason) => {
+                    self.cache_use = CacheUse::Skipped(reason);
+                    None
+                }
+            }
         };
         if let Some(key) = key.filter(|_| cache == CacheMode::Lookup) {
             self.cache.lookup(key, &mut resolver);
@@ -303,6 +339,7 @@ impl Compiler {
             interfaces: interfaces.as_ptr(),
             interface_count: interfaces.len(),
             read: read_callback,
+            cached: cached_callback,
             read_user: (&raw mut resolver).cast(),
         };
 
@@ -314,7 +351,7 @@ impl Compiler {
             modules: DispatchModules::default(),
             ir: HashMap::new(),
             ir_path: None,
-            declarations: None,
+            declarations: Vec::new(),
             entry: None,
         };
         // SAFETY: every pointer in `raw` borrows from locals that outlive the call; the shim
@@ -338,6 +375,7 @@ impl Compiler {
         let mut captured = None;
         if resolver.used_ir() {
             if result == sys::RS_COMPILE_FAILED || (result == sys::RS_OK && !reusable) {
+                self.cache_use = CacheUse::Skipped(DIAGNOSTICS);
                 return self.compile_inner(request, CacheMode::Off);
             }
             if result == sys::RS_OK {
@@ -347,9 +385,38 @@ impl Compiler {
                     return self.compile_inner(request, CacheMode::Capture);
                 }
             }
-        } else if let Some(key) = key.filter(|_| result == sys::RS_OK && reusable) {
-            captured = self.cache.capture(key, &resolver, collected.ir);
+        } else if let Some(key) = key {
+            if result == sys::RS_OK && reusable {
+                let kept = collected
+                    .declarations
+                    .iter()
+                    .map(|(path, text)| (crate::fs::module_key(path), text.clone()))
+                    .collect();
+                captured = self.cache.capture(key, &resolver, collected.ir, kept);
+                self.cache_use = if captured.is_some() {
+                    CacheUse::Miss
+                } else {
+                    CacheUse::Skipped("there are no imports to keep, or they are too large")
+                };
+            } else {
+                self.cache_use = CacheUse::Skipped(DIAGNOSTICS);
+            }
         }
+        let declarations = (!collected.declarations.is_empty()).then(|| {
+            let modules: Vec<&str> = collected
+                .declarations
+                .iter()
+                .map(|(path, text)| {
+                    let kept = || resolver.declarations(&crate::fs::module_key(path));
+                    if text.is_empty() {
+                        kept().unwrap_or_default()
+                    } else {
+                        text
+                    }
+                })
+                .collect();
+            format!("{{\"modules\":[{}]}}", modules.join(","))
+        });
         self.trace = std::mem::take(&mut resolver.trace);
         if let Some(raw) = resolver.error {
             return Err(Error::Compile {
@@ -367,7 +434,7 @@ impl Compiler {
             if failed && result == sys::RS_OK {
                 return Err(Error::Compile {
                     diagnostics: Diagnostics::parse(collected.diagnostics),
-                    declarations: collected.declarations,
+                    declarations,
                 });
             }
         }
@@ -394,7 +461,7 @@ impl Compiler {
                 self.trace.missing = resolver.trace.missing;
                 return Err(Error::Compile {
                     diagnostics,
-                    declarations: collected.declarations,
+                    declarations,
                 });
             }
             sys::RS_INVALID => {
@@ -423,6 +490,7 @@ impl Compiler {
 
         if let Some(index) = matched {
             self.cache.promote(index);
+            self.cache_use = CacheUse::Hit;
         } else if let Some(graph) = captured {
             self.cache.insert(graph);
         }
@@ -443,7 +511,7 @@ impl Compiler {
                         "{}error: {message}\n",
                         collected.diagnostics
                     )),
-                    declarations: collected.declarations.clone(),
+                    declarations: declarations.clone(),
                 })?;
                 code = gl.code.into_bytes();
                 reflection = reflection.map(|json| add_reflection(&json, &gl.reflection));
@@ -500,7 +568,7 @@ impl Compiler {
                         "{}error: {entry} ({profile}): {message}\n",
                         collected.diagnostics
                     )),
-                    declarations: collected.declarations.clone(),
+                    declarations: declarations.clone(),
                 })?;
             }
             outputs.push(TargetOutput {
@@ -512,7 +580,7 @@ impl Compiler {
         Ok(Output {
             targets: outputs,
             diagnostics: Diagnostics::parse(collected.diagnostics),
-            declarations: collected.declarations,
+            declarations,
         })
     }
 }
@@ -539,7 +607,7 @@ struct Collected {
     modules: DispatchModules,
     ir: HashMap<String, Vec<u8>>,
     ir_path: Option<String>,
-    declarations: Option<String>,
+    declarations: Vec<(String, String)>,
     entry: Option<(usize, String)>,
 }
 
@@ -562,6 +630,19 @@ unsafe extern "C" fn read_callback(
             }
             None => 1,
         }
+    }
+}
+
+unsafe extern "C" fn cached_callback(user: *mut c_void, path: *const c_char) -> u8 {
+    if path.is_null() {
+        return 0;
+    }
+    // SAFETY: as for `read_callback`; `path` is not null.
+    unsafe {
+        let resolver = &*user.cast::<Resolver>();
+        resolver
+            .is_cached(&CStr::from_ptr(path).to_string_lossy())
+            .into()
     }
 }
 
@@ -601,7 +682,11 @@ unsafe extern "C" fn sink_callback(
             .messages
             .push((index, String::from_utf8_lossy(bytes).into_owned())),
         sys::RS_DECLARATIONS => {
-            collected.declarations = Some(String::from_utf8_lossy(bytes).into_owned());
+            let text = String::from_utf8_lossy(bytes);
+            let (path, json) = text.split_once('\0').unwrap_or_default();
+            collected
+                .declarations
+                .push((path.to_owned(), json.to_owned()));
         }
         sys::RS_IR_PATH => {
             collected.ir_path = Some(format!(
@@ -714,6 +799,7 @@ mod tests {
         let trace = compiler.trace.clone();
         let cold = compiler.compile(request).unwrap();
         assert_eq!(cold.diagnostics, actual.diagnostics);
+        assert_eq!(cold.declarations, actual.declarations);
         assert_eq!(trace, compiler.trace);
         assert_eq!(cold.targets.len(), actual.targets.len());
         for (lhs, rhs) in cold.targets.iter().zip(&actual.targets) {
@@ -789,6 +875,79 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn declarations_of_cached_modules_match_a_fresh_compile() {
+        let mut compiler = Compiler::new().unwrap();
+        for i in 0..4 {
+            let imports = if i < 2 {
+                "import top; import leaf;"
+            } else {
+                "import leaf; import top;"
+            };
+            let request = shader(imports, &format!("f() + {i}"))
+                .file(
+                    "top.slang",
+                    "module top; __include part; import leaf; public float f(){return g();}",
+                )
+                .file(
+                    "part.slang",
+                    "implementing top; public struct Part : ITag { internal float x; }",
+                )
+                .file(
+                    "leaf.slang",
+                    "module leaf; public interface ITag {} public float g(){return 1;}",
+                )
+                .declarations(true)
+                .target(Target::Wgsl);
+            let output = compare(&mut compiler, &request, i % 2 == 1);
+            let declarations = output.declarations.unwrap();
+            for text in ["part.slang", "\"conformances\":[\"ITag\"]", "\"internal\""] {
+                assert!(declarations.contains(text), "{declarations}");
+            }
+        }
+        let request = shader("import top;", "1")
+            .file("top.slang", "module top; public struct S {}")
+            .declarations(true)
+            .interface("S")
+            .target(Target::Wgsl);
+        compiler.compile_cached(&request).unwrap();
+        assert!(matches!(compiler.cache_use(), CacheUse::Skipped(_)));
+    }
+
+    #[test]
+    fn dispatch_sites_of_cached_modules_are_reported_from_source() {
+        let library = "module lib; public interface IOp { float run(float x); }
+            public struct A : IOp { public float k; public float run(float x) { return x * k; } }
+            public struct B : IOp { public float k; public float run(float x) { return x + k; } }
+            public float pick(int i, float x) {
+                IOp op;
+                if (i == 0) op = A(2.0); else op = B(3.0);
+                return op.run(x);
+            }
+            public float plain(float x) { return x; }";
+        for prefix in ["lib", "other"] {
+            let mut compiler = Compiler::new().unwrap();
+            let mut run = |expression: &str| {
+                let request = shader("import lib;", expression)
+                    .file("lib.slang", library)
+                    .report_dynamic_dispatch(true, vec![prefix.into()])
+                    .target(Target::Wgsl);
+                let warm = compiler.compile_cached(&request);
+                let cache = compiler.cache_use();
+                let cold = compiler.compile(&request);
+                assert_eq!(format!("{cold:?}"), format!("{warm:?}"));
+                (warm.is_ok(), cache)
+            };
+            assert_eq!(run("plain(p.x)"), (true, CacheUse::Miss));
+            assert_eq!(run("plain(p.y)"), (true, CacheUse::Hit));
+            assert_eq!(
+                run("pick(int(p.x), p.y)"),
+                (prefix != "lib", CacheUse::Skipped(DIAGNOSTICS))
+            );
+            assert_eq!(run("plain(p.z)"), (true, CacheUse::Hit));
+        }
     }
 
     #[test]

@@ -7,8 +7,8 @@ use std::str::FromStr;
 
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use redslang::{
-    Compiler, DebugInfo, Diagnostic, Diagnostics, EntryPoint, Error, MatrixLayout, Optimization,
-    Output, Request, Severity, Target, TargetSpec,
+    CacheUse, Compiler, DebugInfo, Diagnostic, Diagnostics, EntryPoint, Error, MatrixLayout,
+    Optimization, Output, Request, Severity, Target, TargetSpec,
 };
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
@@ -579,6 +579,15 @@ fn execute(
         );
         value["missing"] = Value::Array(compiler.missing().map(|(name,kind,file,line)| json!({"name":name,"kind":kind,"file":file,"line":line})).collect());
         value["probed"] = json!(compiler.probed().collect::<Vec<_>>());
+        if cli.serve {
+            let (state, reason) = match compiler.cache_use() {
+                CacheUse::Hit => ("hit", None),
+                CacheUse::Miss => ("miss", None),
+                CacheUse::Skipped(reason) => ("skipped", Some(reason)),
+                _ => ("skipped", None),
+            };
+            value["cache"] = json!({"state": state, "reason": reason});
+        }
         if let Some((wgsl, parse, request)) = &codegen {
             let generated = match (&result, wgsl) {
                 (Ok(_), Some(wgsl)) => Some(generate(wgsl, parse, request)?),

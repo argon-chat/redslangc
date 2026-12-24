@@ -34,7 +34,7 @@ mod reflection;
 mod request;
 mod sys;
 
-pub use compiler::{Compiler, Output, TargetOutput, slang_version};
+pub use compiler::{CacheUse, Compiler, Output, TargetOutput, slang_version};
 pub use diagnostics::{Diagnostic, Diagnostics, Severity};
 pub use error::Error;
 pub use reflection::repair_json;

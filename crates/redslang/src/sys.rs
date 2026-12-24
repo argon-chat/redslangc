@@ -22,6 +22,7 @@ pub(crate) type ReadFn = unsafe extern "C" fn(
     data: *mut *const u8,
     len: *mut usize,
 ) -> i32;
+pub(crate) type CachedFn = unsafe extern "C" fn(user: *mut c_void, path: *const c_char) -> u8;
 pub(crate) type SinkFn = unsafe extern "C" fn(
     user: *mut c_void,
     kind: u32,
@@ -70,6 +71,7 @@ pub(crate) struct RsRequest {
     pub interfaces: *const *const c_char,
     pub interface_count: usize,
     pub read: ReadFn,
+    pub cached: CachedFn,
     pub read_user: *mut c_void,
 }
 

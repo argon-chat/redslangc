@@ -14,6 +14,16 @@ pub(crate) struct Trace {
     pub missing: Vec<(String, &'static str, String, u32)>,
 }
 
+/// Where Slang looks for the IR of the module at `path`.
+pub(crate) fn module_key(path: &str) -> String {
+    let path = normalize(path);
+    if path.ends_with("-module") {
+        path
+    } else {
+        path + "-module"
+    }
+}
+
 // Slang resolves an import name once per session. A module checked after an
 // earlier import can therefore bind a different file than the same module alone.
 fn resolution_context(source: &str) -> Option<String> {
@@ -100,6 +110,7 @@ pub(crate) struct Graph {
     binaries: BTreeSet<PathBuf>,
     trace: Trace,
     ir: HashMap<String, Vec<u8>>,
+    declarations: HashMap<String, String>,
 }
 
 impl Graph {
@@ -122,24 +133,38 @@ impl Graph {
 }
 
 impl ModuleCache {
-    pub fn eligible(request: &Request) -> bool {
+    /// Why `request` cannot use the cache.
+    pub fn refusal(request: &Request) -> Option<&'static str> {
         // Serialized Slang modules lose declaration and #line locations.
-        request.targets.iter().all(|spec| match spec.target {
-            Target::Wgsl => true,
-            Target::Hlsl | Target::Metal | Target::Glsl | Target::Dxil | Target::Dxbc => {
-                !request.line_directives
+        for spec in &request.targets {
+            match spec.target {
+                Target::Wgsl => {}
+                Target::Hlsl | Target::Metal | Target::Glsl | Target::Dxil | Target::Dxbc => {
+                    if request.line_directives {
+                        return Some("a target needs no-line-directives");
+                    }
+                }
+                _ => return Some("a target is not covered"),
             }
-            _ => false,
-        }) && request.debug_info == DebugInfo::None
-            && !request.declarations
-            && request.dynamic_dispatch.is_none()
-            && !request
-                .files
-                .iter()
-                .any(|(path, _)| path.ends_with(".slang-module"))
+        }
+        if request.debug_info != DebugInfo::None {
+            return Some("debug information needs source");
+        }
+        // The main source can add a conformance to an imported type.
+        if !request.interfaces.is_empty() {
+            return Some("interface needs source");
+        }
+        if request
+            .files
+            .iter()
+            .any(|(path, _)| path.ends_with(".slang-module"))
+        {
+            return Some("a file is a .slang-module");
+        }
+        None
     }
 
-    pub fn key(&self, request: &Request) -> Option<u64> {
+    pub fn key(&self, request: &Request) -> Result<u64, &'static str> {
         // Names affect search and shadowing. Only the files read by a particular
         // graph need their contents checked. The main shader always loads from source.
         if request
@@ -147,14 +172,15 @@ impl ModuleCache {
             .iter()
             .any(|(_, value)| !value.bytes().all(|b| b.is_ascii_digit()))
         {
-            return None;
+            return Err("a define is not a number");
         }
         let mut options = request.clone();
-        options.source = resolution_context(&request.source)?;
+        options.source = resolution_context(&request.source)
+            .ok_or("the source has a directive or line continuation that can change its imports")?;
         for (_, bytes) in &mut options.files {
             bytes.clear();
         }
-        Some(self.hash.hash_one(options))
+        Ok(self.hash.hash_one(options))
     }
 
     pub fn lookup<'a>(&'a self, key: u64, resolver: &mut Resolver<'a>) {
@@ -181,12 +207,18 @@ impl ModuleCache {
         key: u64,
         resolver: &Resolver,
         ir: HashMap<String, Vec<u8>>,
+        mut declarations: HashMap<String, String>,
     ) -> Option<Graph> {
         if ir.is_empty() || resolver.disk.keys().any(|p| p.ends_with(".slang-module")) {
             return None;
         }
+        declarations.retain(|path, _| ir.contains_key(path));
         let trace = &resolver.trace;
-        let size = resolver.disk.keys().map(String::len).sum::<usize>()
+        let size = declarations
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+            + resolver.disk.keys().map(String::len).sum::<usize>()
             + ir.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
             + trace
                 .dependencies
@@ -211,6 +243,7 @@ impl ModuleCache {
             binaries: resolver.binaries.clone(),
             trace: trace.clone(),
             ir,
+            declarations,
         };
         (size <= MAX_BYTES && graph.files() <= MAX_FILES).then_some(graph)
     }
@@ -276,6 +309,16 @@ impl Resolver<'_> {
 
     pub fn used_ir(&self) -> bool {
         !self.served.is_empty()
+    }
+
+    pub fn is_cached(&self, path: &str) -> bool {
+        self.served.contains(&module_key(path))
+    }
+
+    /// The declarations kept with the IR of a module this compile loaded from the cache.
+    pub fn declarations(&self, key: &str) -> Option<&str> {
+        let (_, graph) = self.graph.filter(|_| self.served.contains(key))?;
+        graph.declarations.get(key).map(String::as_str)
     }
 
     pub fn matched_graph(&mut self) -> Option<usize> {
@@ -646,13 +689,14 @@ mod tests {
         let cache = ModuleCache::default();
         assert_eq!(
             cache.key(&Request::new("main.slang", "LOAD").define("LOAD", "import leaf;")),
-            None
+            Err("a define is not a number")
         );
     }
 
     #[test]
     fn cache_evicts_the_least_recently_used_graph() {
         let graph = |key| Graph {
+            declarations: HashMap::new(),
             key,
             size: MAX_BYTES / 2,
             memory: 0,

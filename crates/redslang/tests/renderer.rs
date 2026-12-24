@@ -102,6 +102,67 @@ fn validate(output: &Output, capabilities: Capabilities) -> &str {
     code
 }
 
+fn check_shared_position(output: &Output, vertex: bool, invariant: bool) {
+    let wgsl = validate(output, Capabilities::empty());
+    let msl = output.get(Target::Metal).unwrap().text().unwrap();
+    let positions = 1 + usize::from(vertex);
+    for (code, position, qualifier, result) in [
+        (wgsl, "@builtin(position)", "@invariant", "->"),
+        (msl, "[[position]]", "[[invariant]]", "[[vertex]]"),
+    ] {
+        assert_eq!(code.matches(position).count(), positions, "{code}");
+        assert_eq!(
+            code.matches(qualifier).count(),
+            usize::from(vertex && invariant),
+            "{code}"
+        );
+        if let Some((before, _)) = code.split_once(qualifier) {
+            let (_, fields) = before.rsplit_once("struct ").unwrap();
+            let name = fields.split_whitespace().next().unwrap();
+            assert!(code.contains(&format!("{result} {name}")), "{code}");
+        }
+    }
+    assert!(wgsl.contains("@fragment"));
+    assert_eq!(wgsl.contains("@vertex"), vertex);
+    if metal::unavailable().is_none() {
+        metal::compile(msl).unwrap_or_else(|e| panic!("{e}\n{msl}"));
+    }
+}
+
+#[test]
+fn nested_position_survives_either_entry_order() {
+    const VS: &str = r#"
+        [shader("vertex")] Outer vs(float4 a : POSITION) {
+            Outer o;
+            o.inner.p = a;
+            o.inner.uv = a.xy;
+            return o;
+        }
+    "#;
+    const FS: &str = r#"
+        [shader("fragment")] float4 fs(Outer o) : SV_Target {
+            return float4(o.inner.uv, o.inner.p.z, 1);
+        }
+    "#;
+    let mut compiler = Compiler::new().unwrap();
+    for qualifier in ["", "invariant"] {
+        for (first, second) in [(VS, FS), (FS, VS), (FS, "")] {
+            let source = format!(
+                "struct V {{ {qualifier} float4 p : SV_Position; float2 uv : TEXCOORD; }};
+                 struct Outer {{ V inner; }};
+                 {first}{second}"
+            );
+            let request = Request::new("nested.slang", &source)
+                .target(Target::Wgsl)
+                .target(Target::Metal);
+            let output = compiler
+                .compile(&request)
+                .unwrap_or_else(|e| panic!("{e}\n{source}"));
+            check_shared_position(&output, !second.is_empty(), !qualifier.is_empty());
+        }
+    }
+}
+
 #[test]
 fn shared_position_is_invariant_only_on_vertex_output() {
     let source = include_str!("fixtures/invariant.slang");
@@ -120,15 +181,8 @@ fn shared_position_is_invariant_only_on_vertex_output() {
             request = request.entry_point("fs");
         }
         let output = compiler.compile(&request).unwrap();
-        let wgsl = validate(&output, Capabilities::empty());
+        check_shared_position(&output, !fragment_only, true);
         let expected = usize::from(!fragment_only);
-        assert_eq!(wgsl.matches("@invariant").count(), expected, "{wgsl}");
-        assert!(wgsl.contains("@fragment"));
-        let msl = output.get(Target::Metal).unwrap().text().unwrap();
-        assert_eq!(msl.matches("[[invariant]]").count(), expected, "{msl}");
-        if metal::unavailable().is_none() {
-            metal::compile(msl).unwrap_or_else(|e| panic!("{e}\n{msl}"));
-        }
 
         let hlsl = output.get(Target::Hlsl).unwrap().text().unwrap();
         for (entry, stage) in [("vs", "vs"), ("fs", "ps")] {

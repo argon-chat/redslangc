@@ -204,7 +204,7 @@ index 8142d08..a67afcd 100644
          // Keep that qualifier on the resulting output address so the SPIR-V backend
          // can trace the values stored into it after the original declaration is gone.
 diff --git a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
-index 5c28a4e..960323c 100644
+index 85eaf14..286a826 100644
 --- a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
 +++ b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
 @@ -3190,6 +3190,9 @@ private:
@@ -217,15 +217,26 @@ index 5c28a4e..960323c 100644
  
                  // Remove the semantic info from the original struct, but only if
                  // the struct is not used as a return type of another entry point.
-@@ -3852,6 +3855,8 @@ private:
-             // step 3a
-             auto newKey = builder.createStructKey();
-             flattenNestedStructsTransferKeyDecorations(newKey, oldKey);
-+            if (oldKey->findDecoration<IRInvariantDecoration>())
-+                builder.addSimpleDecoration<IRInvariantDecoration>(newKey);
+@@ -3349,6 +3352,10 @@ private:
+                     layout);
+                 if (flattenedStruct != structType)
+                 {
++                    for (auto field : flattenedStruct->getFields())
++                        if (auto invariant = field->getKey()->findDecoration<IRInvariantDecoration>())
++                            invariant->removeAndDeallocate();
++
+                     // Replace the 'old IRParam type' with a 'new IRParam type'
+                     param->setFullType(flattenedStruct);
  
-             auto newField = builder.createStructField(dst, newKey, oldField->getFieldType());
-             copyNameHintAndDebugDecorations(newField, oldField);
+@@ -4818,6 +4825,8 @@ protected:
+         SLANG_OVERRIDE
+     {
+         copyNameHintAndDebugDecorations(newKey, oldKey);
++        if (oldKey->findDecoration<IRInvariantDecoration>())
++            IRBuilder(newKey).addSimpleDecoration<IRInvariantDecoration>(newKey);
+     }
+ 
+     UnownedStringSlice getUserSemanticNameSlice(String& loweredName, bool isUserSemantic) const
 diff --git a/source/slang/ir-passes/slang-ir-lower-out-parameters.cpp b/source/slang/ir-passes/slang-ir-lower-out-parameters.cpp
 index 914f5e7..bdb08c2 100644
 --- a/source/slang/ir-passes/slang-ir-lower-out-parameters.cpp

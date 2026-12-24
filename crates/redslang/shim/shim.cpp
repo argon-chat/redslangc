@@ -14,6 +14,7 @@
 #include <exception>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using Slang::ComPtr;
@@ -459,7 +460,23 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         const char* name = decl ? decl->getName() : nullptr;
         if (!name || !*name) continue;
         const char* path = loaded->getFilePath();
-        if (req.dynamic_dispatch) sink.text(RS_MODULE, i, std::string(path) + '\0' + name);
+        if (req.dynamic_dispatch) {
+            // __include adds a locationless container with the file's declarations below it.
+            std::unordered_set<std::string> files{path};
+            std::vector<slang::DeclReflection*> work{decl};
+            while (!work.empty()) {
+                auto parent = work.back();
+                work.pop_back();
+                for (unsigned j = 0; j < parent->getChildrenCount(); ++j) {
+                    auto child = parent->getChild(j);
+                    slang::SourceLocation at;
+                    if (SLANG_SUCCEEDED(session->getDeclSourceLocation(child, &at)) && at.filePath)
+                        files.insert(at.filePath);
+                    if (child->getChildrenCount()) work.push_back(child);
+                }
+            }
+            for (const auto& file : files) sink.text(RS_MODULE, i, file + '\0' + name);
+        }
         auto [first, inserted] = modules.emplace(name, path);
         if (!inserted) {
             sink.text(RS_DIAGNOSTICS, 0, std::string(path) + "(1,1): error: module '" + name +

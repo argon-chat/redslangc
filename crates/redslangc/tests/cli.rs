@@ -1116,6 +1116,19 @@ IModel pick(bool b) { if (b) return A(); return B(); }
     );
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(json(&out)["messages"][0]["code"], 50102);
+    let generic = direct
+        .replace("eval()", "eval<T>(T x)")
+        .replace(".eval<T>(T x)", ".eval<float>(1.0)");
+    let included = serde_json::json!({
+        "source":"module root; __include \"part.slang\";",
+        "file":{"part.slang":format!("implementing root;\n{generic}")},
+        "dynamic-dispatch":"error", "dynamic-dispatch-prefix":["root"]
+    });
+    let out = run_with_stdin(&["--request", "-"], &included.to_string());
+    let v = json(&out);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["messages"][0]["code"], 50103);
+    assert_eq!(v["messages"][0]["file"], "part.slang");
 }
 
 fn cold_and_warm(child: &mut std::process::Child, input: &Value) -> Value {

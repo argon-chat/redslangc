@@ -52,7 +52,10 @@ impl Diagnostics {
         let mut lines = raw.split_inclusive('\n').peekable();
         let mut failed = false;
         while let Some(header) = lines.next() {
-            let Some(title) = header.strip_prefix("note[E50102]") else {
+            let Some(title) = header
+                .strip_prefix("note")
+                .filter(|s| s.starts_with("[E50102]") || s.starts_with("[E50103]"))
+            else {
                 output.push_str(header);
                 continue;
             };
@@ -74,11 +77,7 @@ impl Diagnostics {
                 }
             }
             failed |= errors;
-            output.push_str(if errors {
-                "error[E50102]"
-            } else {
-                "warning[E50102]"
-            });
+            output.push_str(if errors { "error" } else { "warning" });
             output.push_str(title);
             output.push_str(&body);
         }

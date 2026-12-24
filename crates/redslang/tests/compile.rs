@@ -817,3 +817,34 @@ fn implementing_matches_the_whole_quoted_module_name() {
     std::fs::remove_file(dir.join("part.slang")).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn wgsl_diagnoses_only_live_doubles_at_the_shader() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = r#"RWStructuredBuffer<double> values;
+        [shader("compute")][numthreads(1,1,1)]
+        void main(uint3 id : SV_DispatchThreadID) { values[id.x] += 1.0; }
+    "#;
+    for source in [source.to_owned(), source.replace("double", "double2")] {
+        let request = Request::new("precision.slang", source).target(Target::Wgsl);
+        let Err(Error::Compile { diagnostics, .. }) = compiler.compile(&request) else {
+            panic!("WGSL cannot represent double");
+        };
+        assert!(
+            diagnostics
+                .items
+                .iter()
+                .any(|d| d.severity == Severity::Error
+                    && d.file.as_deref() == Some("precision.slang")
+                    && matches!(d.line, Some(1 | 3))
+                    && d.message.contains("double")),
+            "{}",
+            diagnostics.raw
+        );
+    }
+    let dead = r#"double unused(double x) { return x * x; }
+        [shader("compute")][numthreads(1,1,1)] void main() {}"#;
+    compiler
+        .compile(&Request::new("dead.slang", dead).target(Target::Wgsl))
+        .unwrap();
+}

@@ -1,0 +1,98 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 9] Diagnose double when emitting WGSL
+
+Reject only types and literals that survive optimization and need WGSL
+output. Use IR source locations instead of throwing an internal error.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/source/slang/emission/slang-emit-wgsl.cpp b/source/slang/emission/slang-emit-wgsl.cpp
+index f225c8b..7c3370c 100644
+--- a/source/slang/emission/slang-emit-wgsl.cpp
++++ b/source/slang/emission/slang-emit-wgsl.cpp
+@@ -495,6 +495,34 @@ const char* WGSLSourceEmitter::getWgslImageFormat(IRTextureTypeBase* type)
+     return "rgba32float";
+ }
+ 
++void WGSLSourceEmitter::diagnoseDouble(IRType* type)
++{
++    if (m_diagnosedDouble)
++        return;
++    m_diagnosedDouble = true;
++
++    // A shared scalar type can first appear in a standard-library vector or resource type.
++    List<IRInst*> pending;
++    HashSet<IRInst*> seen;
++    pending.add(type);
++    for (Index i = 0; i < pending.getCount(); ++i)
++    {
++        for (auto use = pending[i]->firstUse; use; use = use->nextUse)
++        {
++            auto user = use->getUser();
++            if (getSourceManager()->findSourceView(user->sourceLoc))
++            {
++                getSink()->diagnose(Diagnostics::DoubleNotSupportedInWgsl{
++                    .location = user->sourceLoc});
++                return;
++            }
++            if (seen.add(user))
++                pending.add(user);
++        }
++    }
++    getSink()->diagnose(Diagnostics::DoubleNotSupportedInWgsl{.location = type->sourceLoc});
++}
++
+ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+ {
+     switch (type->getOp())
+@@ -543,8 +571,7 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
+         m_writer->emit("f32");
+         break;
+     case kIROp_DoubleType:
+-        // There is no "f64" type in WGSL
+-        SLANG_UNEXPECTED("'double' type emitted");
++        diagnoseDouble(type);
+         break;
+     case kIROp_Int8Type:
+     case kIROp_UInt8Type:
+@@ -1279,8 +1306,7 @@ void WGSLSourceEmitter::emitSimpleValueImpl(IRInst* inst)
+ 
+                 case BaseType::Double:
+                     {
+-                        // There is not "f64" in WGSL
+-                        SLANG_UNEXPECTED("'double' type emitted");
++                        diagnoseDouble(type);
+                     }
+                     break;
+                 }
+diff --git a/source/slang/emission/slang-emit-wgsl.h b/source/slang/emission/slang-emit-wgsl.h
+index cdec51e..ad77e94 100644
+--- a/source/slang/emission/slang-emit-wgsl.h
++++ b/source/slang/emission/slang-emit-wgsl.h
+@@ -84,6 +84,8 @@ public:
+ 
+ private:
+     bool maybeEmitSystemSemantic(IRInst* inst);
++    void diagnoseDouble(IRType* type);
++    bool m_diagnosedDouble = false;
+ 
+     // Emit the matrix type with 'rowCountWGSL' WGSL-rows and 'colCountWGSL' WGSL-columns
+     void emitMatrixType(
+diff --git a/source/slang/slang-diagnostics.lua b/source/slang/slang-diagnostics.lua
+index 8528866..edf9824 100644
+--- a/source/slang/slang-diagnostics.lua
++++ b/source/slang/slang-diagnostics.lua
+@@ -6570,6 +6570,13 @@ err(
+     span { loc = "location", message = "WGSL can only trace with a 'ray_query' that is a local variable of the function using it, so a RayQuery cannot be kept in a struct, in an array or at module scope." }
+ )
+ 
++err(
++    "double-not-supported-in-wgsl",
++    56116,
++    "WGSL does not support 'double'",
++    span { loc = "location", message = "WGSL has no 'double' type. Use 'float' for 32-bit arithmetic." }
++)
++
+ -- SPIRV (57001-57007)
+ 
+ warning(

@@ -586,6 +586,16 @@ fn execute(
                 CacheUse::Skipped(reason) => ("skipped", Some(reason)),
                 _ => ("skipped", None),
             };
+            let reason = compiler.uncached_diagnostic().map_or_else(
+                || reason.map(str::to_owned),
+                |d| {
+                    let file = d.file.as_deref().unwrap_or_default();
+                    let line = d.line.unwrap_or_default();
+                    let code = d.code.map_or_else(String::new, |c| format!(" E{c:05}"));
+                    let reason = reason.unwrap_or_default();
+                    Some(format!("{reason}: {file}({line}){code}: {}", d.message))
+                },
+            );
             value["cache"] = json!({"state": state, "reason": reason});
         }
         if let Some((wgsl, parse, request)) = &codegen {

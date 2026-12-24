@@ -33,6 +33,7 @@ extern "C" {
 
 typedef int32_t (*rs_read_fn)(void* user, const char* path, const uint8_t** data, size_t* len);
 typedef uint8_t (*rs_cached_fn)(void* user, const char* path);
+typedef uint8_t (*rs_keep_fn)(void* user, const char* diagnostics, size_t len);
 typedef void (*rs_sink_fn)(void* user, uint32_t kind, size_t index, const void* data, size_t len);
 
 enum : uint32_t {
@@ -87,6 +88,8 @@ struct rs_request {
     rs_read_fn read;
     // True for a module the caller answered with IR.
     rs_cached_fn cached;
+    // Gets what checking the modules reported, and says whether the IR is of use with it.
+    rs_keep_fn keep;
     void* read_user;
 };
 
@@ -503,7 +506,9 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
     sink.blob(RS_DIAGNOSTICS, 0, diag);
     if (!module) return RS_COMPILE_FAILED;
 
-    const bool capture = req.capture_ir && (!diag || !diag->getBufferSize());
+    const char* reported = diag ? static_cast<const char*>(diag->getBufferPointer()) : "";
+    const bool keep = req.keep(req.read_user, reported, diag ? diag->getBufferSize() : 0);
+    const bool capture = req.capture_ir && keep;
     std::unordered_map<std::string, std::string> modules;
     for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i) {
         auto loaded = session->getLoadedModule(i);
@@ -646,6 +651,7 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i) {
             auto imported = session->getLoadedModule(i);
             if (imported == module) continue;
+            if (req.cached(req.read_user, imported->getFilePath())) continue;
             std::string path = imported->getFilePath();
             if (path.size() < 6 || path.compare(path.size() - 6, 6, ".slang") != 0) continue;
             ComPtr<ISlangBlob> ir;

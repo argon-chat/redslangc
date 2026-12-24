@@ -28,17 +28,18 @@ pub fn unavailable() -> Option<String> {
     if !cfg!(target_os = "macos") {
         return Some("metallib needs macOS with the Metal toolchain (`xcrun metal`)".into());
     }
-    let found = Command::new("xcrun")
-        .args(["-sdk", "macosx", "--find", "metal"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    (!found).then(|| {
-        "the Metal toolchain was not found (`xcrun -sdk macosx --find metal` failed); install \
-         Xcode and run `xcodebuild -downloadComponent MetalToolchain`"
-            .into()
-    })
+    static READY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+    if !*ready {
+        // xcrun can find the Metal stub even when Xcode has no compiler installed.
+        if let Err(why) = compile("#include <metal_stdlib>\nkernel void probe() {}\n") {
+            return Some(format!(
+                "Metal probe failed ({why}). Install Xcode and run `xcodebuild -downloadComponent MetalToolchain`"
+            ));
+        }
+        *ready = true;
+    }
+    None
 }
 
 /// Compiles MSL `source` into a metallib.

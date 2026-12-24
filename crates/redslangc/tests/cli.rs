@@ -982,3 +982,63 @@ fn files_and_probes_cover_imports_and_both_include_kinds() {
     }
     assert!(child.wait_with_output().unwrap().status.success());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_probe_retries_after_failure_and_remembers_success() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("metal");
+    let fake = dir.0.join("xcrun");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo x >> "$LOG"
+[ -f "$READY" ] || exit 1
+while [ "$1" != "-o" ]; do shift; done
+echo library > "$2"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = dir.0.join("calls");
+    let ready = dir.0.join("ready");
+    let mut child = redslangc()
+        .arg("--serve")
+        .env("PATH", &dir.0)
+        .env("LOG", &log)
+        .env("READY", &ready)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"codegen":{
+        "backends":["metallib"],
+        "wgsl":"@compute @workgroup_size(1) fn a() {} @compute @workgroup_size(1) fn b() {}"
+    }});
+    let bad = request(&mut child, &input);
+    let missing = &bad["codegen"]["unavailable"]["metallib"];
+    assert!(
+        missing.as_str().unwrap().contains("MetalToolchain"),
+        "{bad}"
+    );
+    for entry in bad["codegen"]["entry-points"].as_array().unwrap() {
+        assert!(entry["no-blob"].as_array().unwrap().is_empty());
+    }
+    let count = || std::fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(count(), 1);
+    std::fs::write(&ready, "").unwrap();
+    let good = request(&mut child, &input);
+    assert!(
+        good["codegen"]["unavailable"]["metallib"].is_null(),
+        "{good}"
+    );
+    assert_eq!(count(), 4);
+    std::fs::remove_file(ready).unwrap();
+    let individual = request(&mut child, &input);
+    assert!(individual["codegen"]["unavailable"]["metallib"].is_null());
+    for entry in individual["codegen"]["entry-points"].as_array().unwrap() {
+        assert_eq!(entry["no-blob"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(count(), 6);
+    assert!(child.wait_with_output().unwrap().status.success());
+}

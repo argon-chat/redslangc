@@ -1,0 +1,32 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 10] Preserve shared WGSL varying field decorations during flattening
+
+Clone nested field decorations so flattening one entry point leaves the
+semantics intact for subsequent entries that share the same struct.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
+index 5c28a4e..85eaf14 100644
+--- a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
++++ b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
+@@ -3805,7 +3805,7 @@ private:
+         //
+         //  3a WGSL. Emit 'newField' with 'newKey' equal to 'oldField' and 'oldKey', respectively,
+         //      where 'oldKey' is the key corresponding to 'oldField'.
+-        //      Add 'decorations which carry semantic info' to 'newField', and move all decorations
++        //      Add 'decorations which carry semantic info' to 'newField', and copy all decorations
+         //      of 'oldKey' to 'newKey'.
+         //  3b. Store a mapping from 'oldField' to 'newField' in 'mapFieldToField'. This info is
+         //  needed to copy between types.
+@@ -5576,7 +5576,9 @@ protected:
+     void flattenNestedStructsTransferKeyDecorations(IRInst* newKey, IRInst* oldKey) const
+         SLANG_OVERRIDE
+     {
+-        oldKey->transferDecorationsTo(newKey);
++        // Other entry points may still need the same field semantics.
++        IRCloneEnv env;
++        cloneInstDecorationsAndChildren(&env, oldKey->getModule(), oldKey, newKey);
+     }
+ 
+     UnownedStringSlice getUserSemanticNameSlice(String& loweredName, bool isUserSemantic) const

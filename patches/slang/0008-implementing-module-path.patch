@@ -1,0 +1,34 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 8] Match full module paths before trying the short name
+
+Preserve the relative file spelling accepted for simple module identifiers
+while allowing a quoted module name to contain directory components.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/source/slang/semantic-checking/slang-check-decl.cpp b/source/slang/semantic-checking/slang-check-decl.cpp
+index 66ff3b6..71d9f8d 100644
+--- a/source/slang/semantic-checking/slang-check-decl.cpp
++++ b/source/slang/semantic-checking/slang-check-decl.cpp
+@@ -19152,7 +19152,7 @@ void SemanticsDeclHeaderVisitor::visitIncludeDecl(IncludeDecl* decl)
+     if (auto implementing = as<ImplementingDecl>(firstDeclInFile))
+     {
+         // The file we are including must be implementing the current module.
+-        auto moduleName = getSimpleModuleName(implementing->moduleNameAndLoc.name);
++        auto implementation = implementing->moduleNameAndLoc.name;
+         auto expectedModuleName = moduleDecl->getName();
+         bool shouldSkipDiagnostic = false;
+ 
+@@ -19180,8 +19180,11 @@ void SemanticsDeclHeaderVisitor::visitIncludeDecl(IncludeDecl* decl)
+         {
+             // First check for the case when the user has put a file extension
+             // in the include path
+-            String moduleNameStr = moduleName.getUnownedSlice();
+             String expectedModuleNameStr = getText(expectedModuleName).getUnownedSlice();
++            bool isPath = expectedModuleNameStr.indexOf('/') >= 0 ||
++                          expectedModuleNameStr.indexOf('\\') >= 0;
++            auto moduleName = isPath ? getText(implementation) : getSimpleModuleName(implementation);
++            String moduleNameStr = moduleName.getUnownedSlice();
+ 
+             // Check if module name has a source file extension
+             if (moduleNameStr.endsWith(".slang"))

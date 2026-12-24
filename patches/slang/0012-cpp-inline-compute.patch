@@ -1,0 +1,22 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 12] Use the prelude inline hint for C++ compute workhorses
+
+Let C++ hosts inline the invocation into the group loop by defining
+SLANG_FORCE_INLINE. Leave exported entry point signatures alone.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/source/slang/emission/slang-emit-cpp.cpp b/source/slang/emission/slang-emit-cpp.cpp
+index 014149b..b3d9dc9 100644
+--- a/source/slang/emission/slang-emit-cpp.cpp
++++ b/source/slang/emission/slang-emit-cpp.cpp
+@@ -1018,6 +1018,9 @@ void CPPSourceEmitter::emitSimpleFuncImpl(IRFunc* func)
+         // Because the workhorse function doesn't have the right signature to service
+         // general-purpose calls, it is being emitted with a `_` prefix.
+         //
++        if (m_target == CodeGenTarget::CPPSource &&
++            entryPointDecor->getProfile().getStage() == Stage::Compute)
++            m_writer->emit("SLANG_FORCE_INLINE ");
+         StringBuilder prefixName;
+         prefixName << "_" << name;
+         emitType(resultType, prefixName);

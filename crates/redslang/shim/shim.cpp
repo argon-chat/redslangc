@@ -258,6 +258,8 @@ private:
         using K = slang::DeclReflection::Kind;
         switch (kind) {
         case K::Struct: return "struct";
+        case K::Interface: return "interface";
+        case K::Extension: return "extension";
         case K::Func: return "func";
         case K::Module: return "module";
         case K::Generic: return "generic";
@@ -271,6 +273,16 @@ private:
     void children(slang::DeclReflection* decl) {
         out_ += '[';
         bool first = true;
+        using K = slang::DeclReflection::Kind;
+        if (decl && decl->getKind() == K::Generic) {
+            auto generic = decl->asGeneric();
+            auto inner = generic ? generic->getInnerDecl() : nullptr;
+            if (inner && (inner->getKind() == K::Interface || inner->getKind() == K::Extension ||
+                          inner->getKind() == K::Struct)) {
+                declaration(inner);
+                first = false;
+            }
+        }
         unsigned count = decl ? decl->getChildrenCount() : 0;
         for (unsigned i = 0; i < count; ++i) {
             slang::DeclReflection* child = decl->getChild(i);
@@ -316,11 +328,24 @@ private:
         out_ += ']';
     }
 
-    void type_name(slang::TypeReflection* type) {
+    static std::string full_name(slang::TypeReflection* type) {
         ComPtr<slang::IBlob> name;
-        if (!type || SLANG_FAILED(type->getFullName(name.writeRef())) || !name) return;
-        out_ += ",\"type\":";
-        json_string(out_, static_cast<const char*>(name->getBufferPointer()), name->getBufferSize());
+        if (!type || SLANG_FAILED(type->getFullName(name.writeRef())) || !name) return {};
+        return {static_cast<const char*>(name->getBufferPointer()), name->getBufferSize()};
+    }
+
+    void conformances(slang::DeclReflection* decl) {
+        out_ += ",\"conformances\":[";
+        bool first = true;
+        for (auto child : decl->getChildren()) {
+            if (child->getKind() != slang::DeclReflection::Kind::Inheritance) continue;
+            auto base = child->getType();
+            if (!base || base->getKind() != slang::TypeReflection::Kind::Interface) continue;
+            if (!first) out_ += ',';
+            first = false;
+            json_string(out_, full_name(base).c_str());
+        }
+        out_ += ']';
     }
 
     void declaration(slang::DeclReflection* decl) {
@@ -329,7 +354,12 @@ private:
         out_ += "{\"kind\":\"";
         out_ += kind_name(kind);
         out_ += "\",\"name\":";
-        json_string(out_, decl->getName());
+        if (kind == K::Extension)
+            json_string(out_, full_name(decl->getType()).c_str());
+        else
+            json_string(out_, decl->getName());
+        out_ += ",\"visibility\":";
+        json_string(out_, decl->getVisibility());
         slang::SourceLocation at;
         if (SLANG_SUCCEEDED(session_->getDeclSourceLocation(decl, &at)) && at.filePath) {
             out_ += ",\"file\":";
@@ -342,9 +372,19 @@ private:
             break;
         case K::Variable:
             attributes(decl->asVariable());
-            type_name(decl->asVariable()->getType());
+            if (auto name = full_name(decl->asVariable()->getType()); !name.empty()) {
+                out_ += ",\"type\":";
+                json_string(out_, name.c_str());
+            }
+            break;
+        case K::Interface:
+            attributes(decl->getType());
+            break;
+        case K::Extension:
+            conformances(decl);
             break;
         case K::Struct: {
+            conformances(decl);
             slang::TypeReflection* type = decl->getType();
             attributes(type);
             bool first = true;

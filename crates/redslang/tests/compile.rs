@@ -660,3 +660,271 @@ fn reflection_says_a_texture_is_a_depth_texture() {
     assert_eq!(shadow("depth"), Some(Value::Bool(true)));
     assert_eq!(shadow("plain"), None);
 }
+
+#[test]
+fn declarations_distinguish_direct_conformances_and_extension_owners() {
+    let source = r#"
+        module model;
+        namespace orbit {
+            public interface IShape { float area(); }
+            public interface ITag {}
+            public struct Circle : IShape {
+                private float radius;
+                public float area() { return radius * radius; }
+            }
+            struct Hidden {}
+            interface IValue<T> {}
+            struct Box<T> : IValue<T> {}
+        }
+        extension orbit.Circle : orbit.ITag {}
+        [shader("compute")][numthreads(1,1,1)] void main() {}
+    "#;
+    let request = Request::new("model.slang", source)
+        .declarations(true)
+        .interface("orbit.ITag")
+        .target(Target::Hlsl);
+    let output = Compiler::new().unwrap().compile(&request).unwrap();
+    let json: Value = serde_json::from_str(output.declarations.as_deref().unwrap()).unwrap();
+    let decls = &json["modules"][0]["declarations"];
+    fn named<'a>(list: &'a Value, name: &str) -> &'a Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .unwrap()
+    }
+    let namespace = named(decls, "orbit");
+    assert_eq!(namespace["visibility"], "public");
+    let children = &namespace["children"];
+    let interface = named(children, "IShape");
+    assert_eq!(interface["kind"], "interface");
+    assert_eq!(
+        named(&interface["children"], "area")["visibility"],
+        "public"
+    );
+    assert_eq!(named(children, "Hidden")["visibility"], "internal");
+    let circle = named(children, "Circle");
+    assert_eq!(circle["visibility"], "public");
+    assert_eq!(
+        named(&circle["children"], "radius")["visibility"],
+        "private"
+    );
+    assert_eq!(circle["conformances"], serde_json::json!(["orbit.IShape"]));
+    assert_eq!(circle["conforms"], serde_json::json!(["orbit.ITag"]));
+    let extension = named(decls, "orbit.Circle");
+    assert_eq!(extension["kind"], "extension");
+    assert_eq!(extension["file"], "model.slang");
+    assert!(extension["line"].is_number());
+    let generic = named(children, "Box");
+    assert_eq!(generic["kind"], "generic");
+    assert_eq!(
+        generic["children"][0]["conformances"],
+        serde_json::json!(["orbit.IValue<T>"])
+    );
+    assert_eq!(extension["conformances"], serde_json::json!(["orbit.ITag"]));
+}
+
+#[test]
+fn duplicate_extension_conformances_are_visible_in_both_imports() {
+    let source = r#"import first; import second;
+        [shader("compute")][numthreads(1,1,1)] void main() {}"#;
+    let mut request = Request::new("main.slang", source)
+        .module(
+            "common",
+            "module common; namespace game { public interface ITag {} public struct A {}; }",
+        )
+        .declarations(true)
+        .target(Target::Hlsl);
+    for name in ["first", "second"] {
+        request = request.module(
+            name,
+            format!("module {name}; import common; extension game.A : game.ITag {{}}"),
+        );
+    }
+    let output = Compiler::new().unwrap().compile(&request).unwrap();
+    let json: Value = serde_json::from_str(output.declarations.as_deref().unwrap()).unwrap();
+    let modules = json["modules"].as_array().unwrap();
+    for name in ["first", "second"] {
+        let owner = modules.iter().find(|m| m["name"] == name).unwrap();
+        let extension = &owner["declarations"][0];
+        assert_eq!(extension["kind"], "extension");
+        assert_eq!(extension["name"], "game.A");
+        assert_eq!(extension["conformances"], serde_json::json!(["game.ITag"]));
+    }
+}
+
+#[test]
+fn qualified_names_reach_nested_fields_and_buffer_elements() {
+    let source = r#"
+        namespace orbit { namespace sim {
+            struct Particle { float4 position; };
+            struct Frame { Particle first; };
+        } }
+        ConstantBuffer<orbit.sim.Frame> frame;
+        StructuredBuffer<orbit.sim.Particle> particles;
+        [shader("fragment")] float4 main() : SV_Target {
+            return frame.first.position + particles[0].position;
+        }
+    "#;
+    let request = Request::new("types.slang", source)
+        .target(Target::Hlsl)
+        .target(Target::Wgsl);
+    let output = Compiler::new().unwrap().compile(&request).unwrap();
+    for target in [Target::Hlsl, Target::Wgsl] {
+        let json = reflection(&output, target);
+        let params = &json["parameters"];
+        let frame = &params[0]["type"]["elementType"];
+        assert_eq!(frame["name"], "Frame");
+        assert_eq!(frame["fullName"], "orbit.sim.Frame");
+        for particle in [
+            &frame["fields"][0]["type"],
+            &params[1]["type"]["resultType"],
+        ] {
+            assert_eq!(particle["name"], "Particle");
+            assert_eq!(particle["fullName"], "orbit.sim.Particle");
+        }
+    }
+}
+
+#[test]
+fn implementing_matches_the_whole_quoted_module_name() {
+    let mut compiler = Compiler::new().unwrap();
+    let dir = std::env::temp_dir().join(format!("redslang-include-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["game/test", "sk.color", "game/ui/test"] {
+        let source = format!(
+            r#"module "{name}";
+            __include "part";
+            [shader("fragment")] float4 main() : SV_Target {{ return color(); }}"#
+        );
+        let part = format!(r#"implementing "{name}"; float4 color() {{ return 1; }}"#);
+        let request = || {
+            Request::new("test.slang", &source)
+                .module_name(name)
+                .target(Target::Hlsl)
+        };
+        compiler
+            .compile(&request().file("part.slang", part.as_bytes()))
+            .unwrap();
+        std::fs::write(dir.join("part.slang"), &part).unwrap();
+        compiler.compile(&request().search_path(&dir)).unwrap();
+        let other = request().file("part.slang", part.replace(name, "other/test"));
+        let Err(Error::Compile { diagnostics, .. }) = compiler.compile(&other) else {
+            panic!("accepted an implementation of another module");
+        };
+        assert!(diagnostics.items.iter().any(|d| d.code == Some(30502)));
+    }
+    std::fs::remove_file(dir.join("part.slang")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn wgsl_diagnoses_only_live_doubles_at_the_shader() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = r#"RWStructuredBuffer<double> values;
+        [shader("compute")][numthreads(1,1,1)]
+        void main(uint3 id : SV_DispatchThreadID) { values[id.x] += 1.0; }
+    "#;
+    for source in [source.to_owned(), source.replace("double", "double2")] {
+        let request = Request::new("precision.slang", source).target(Target::Wgsl);
+        let Err(Error::Compile { diagnostics, .. }) = compiler.compile(&request) else {
+            panic!("WGSL cannot represent double");
+        };
+        assert!(
+            diagnostics
+                .items
+                .iter()
+                .any(|d| d.severity == Severity::Error
+                    && d.file.as_deref() == Some("precision.slang")
+                    && matches!(d.line, Some(1 | 3))
+                    && d.message.contains("double")),
+            "{}",
+            diagnostics.raw
+        );
+    }
+    let dead = r#"double unused(double x) { return x * x; }
+        [shader("compute")][numthreads(1,1,1)] void main() {}"#;
+    compiler
+        .compile(&Request::new("dead.slang", dead).target(Target::Wgsl))
+        .unwrap();
+}
+
+fn invariant_position(words: &[u32]) -> bool {
+    // OpDecorate <id> Invariant
+    words
+        .windows(3)
+        .any(|w| w[0] == (3 << 16 | 71) && w[2] == 18)
+}
+
+#[test]
+fn invariant_vertex_position_survives_each_backend() {
+    for source in [
+        r#"struct Out { invariant float4 p : SV_Position; };
+[shader("vertex")] Out vs(float4 pos : POSITION) { Out o; o.p = pos; return o; }"#,
+        r#"[shader("vertex")] void vs(float4 pos : POSITION, invariant out float4 p : SV_Position) { p = pos; }"#,
+    ]
+    .into_iter()
+    .flat_map(|s| [s.to_owned(), s.replace("SV_Position", "SV_Position0")])
+    {
+        let request = Request::new("position.slang", source)
+            .target(Target::Wgsl)
+            .target(Target::Hlsl)
+            .target(Target::Glsl)
+            .target(Target::Metal)
+            .target(Target::Spirv);
+        let output = Compiler::new().unwrap().compile(&request).unwrap();
+        let text = |t| output.get(t).unwrap().text().unwrap();
+        let wgsl = text(Target::Wgsl);
+        validate_wgsl(wgsl);
+        for (target, needle) in [
+            (Target::Hlsl, "precise "),
+            (Target::Wgsl, "@invariant"),
+            (Target::Metal, "[[invariant]]"),
+            (Target::Glsl, "invariant gl_Position;"),
+        ] {
+            assert!(text(target).contains(needle), "{}", text(target));
+        }
+        let words: Vec<_> = output
+            .get(Target::Spirv)
+            .unwrap()
+            .code
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        assert!(invariant_position(&words));
+
+        #[cfg(feature = "codegen")]
+        {
+            use redslang::codegen::{MSL_VERSION, ParseOptions, PipelineLayout, Shader};
+            let shader = Shader::parse(wgsl, &ParseOptions::default()).unwrap();
+            let layout = PipelineLayout::default();
+            assert!(invariant_position(&shader.spirv(&layout, "vs").unwrap()));
+            let (hlsl, _) = shader.hlsl(&layout, "vs", None, false).unwrap();
+            assert!(hlsl.contains("precise "), "{hlsl}");
+            let (msl, _) = shader.msl(&layout, "vs", None, MSL_VERSION).unwrap();
+            assert!(msl.contains("invariant"), "{msl}");
+        }
+    }
+}
+
+#[test]
+fn invariant_requires_a_vertex_position_output() {
+    for source in [
+        r#"struct Invalid { invariant float value; }; [shader("compute")][numthreads(1,1,1)] void main() {}"#,
+        r#"struct V { invariant float4 p : SV_Position; };
+            [shader("compute")][numthreads(1,1,1)] void main(V v) {}"#,
+        r#"struct V { invariant float4 p : SV_Position; };
+            [shader("fragment")] float4 fs(V v[1]) : SV_Target { return v[0].p; }"#,
+        r#"struct V { invariant float4 p : SV_Position; };
+            [shader("compute")][numthreads(1,1,1)] void main(V v[1][1]) {}"#,
+        r#"[shader("fragment")] float4 fs(invariant float4 p : SV_Position) : SV_Target { return p; }"#,
+        r#"[shader("vertex")] void vs(invariant out float4 p : TEXCOORD0) { p = 1; }"#,
+    ] {
+        let request = Request::new("invalid.slang", source).target(Target::Wgsl);
+        let Err(Error::Compile { diagnostics, .. }) = Compiler::new().unwrap().compile(&request)
+        else {
+            panic!("accepted {source}");
+        };
+        assert!(diagnostics.items.iter().any(|d| d.code == Some(56117)));
+    }
+}

@@ -102,6 +102,124 @@ fn validate(output: &Output, capabilities: Capabilities) -> &str {
     code
 }
 
+fn check_shared_position(output: &Output, vertex: bool, invariant: bool) {
+    let wgsl = validate(output, Capabilities::empty());
+    let msl = output.get(Target::Metal).unwrap().text().unwrap();
+    let positions = 1 + usize::from(vertex);
+    for (code, position, qualifier, result) in [
+        (wgsl, "@builtin(position)", "@invariant", "->"),
+        (msl, "[[position]]", "[[invariant]]", "[[vertex]]"),
+    ] {
+        assert_eq!(code.matches(position).count(), positions, "{code}");
+        assert_eq!(
+            code.matches(qualifier).count(),
+            usize::from(vertex && invariant),
+            "{code}"
+        );
+        if let Some((before, _)) = code.split_once(qualifier) {
+            let (_, fields) = before.rsplit_once("struct ").unwrap();
+            let name = fields.split_whitespace().next().unwrap();
+            assert!(code.contains(&format!("{result} {name}")), "{code}");
+        }
+    }
+    assert!(wgsl.contains("@fragment"));
+    assert_eq!(wgsl.contains("@vertex"), vertex);
+    if metal::unavailable().is_none() {
+        metal::compile(msl).unwrap_or_else(|e| panic!("{e}\n{msl}"));
+    }
+}
+
+#[test]
+fn nested_position_survives_either_entry_order() {
+    const VS: &str = r#"
+        [shader("vertex")] Outer vs(float4 a : POSITION) {
+            Outer o;
+            o.inner.p = a;
+            o.inner.uv = a.xy;
+            return o;
+        }
+    "#;
+    const FS: &str = r#"
+        [shader("fragment")] float4 fs(Outer o) : SV_Target {
+            return float4(o.inner.uv, o.inner.p.z, 1);
+        }
+    "#;
+    let mut compiler = Compiler::new().unwrap();
+    for qualifier in ["", "invariant"] {
+        for (first, second) in [(VS, FS), (FS, VS), (FS, "")] {
+            let source = format!(
+                "struct V {{ {qualifier} float4 p : SV_Position; float2 uv : TEXCOORD; }};
+                 struct Outer {{ V inner; }};
+                 {first}{second}"
+            );
+            let request = Request::new("nested.slang", &source)
+                .target(Target::Wgsl)
+                .target(Target::Metal);
+            let output = compiler
+                .compile(&request)
+                .unwrap_or_else(|e| panic!("{e}\n{source}"));
+            check_shared_position(&output, !second.is_empty(), !qualifier.is_empty());
+        }
+    }
+}
+
+#[test]
+fn shared_position_is_invariant_only_on_vertex_output() {
+    let source = include_str!("fixtures/invariant.slang");
+    let mut compiler = Compiler::new().unwrap();
+    let dxc = redslang::dxc::Dxc::load();
+    if let Err(message) = &dxc {
+        skip("dxc", message);
+    }
+    for fragment_only in [false, true] {
+        let mut request = Request::new("invariant.slang", source)
+            .target(Target::Wgsl)
+            .target(Target::Hlsl.with_profile("sm_5_1"))
+            .target(Target::Metal)
+            .target(Target::Spirv);
+        if fragment_only {
+            request = request.entry_point("fs");
+        }
+        let output = compiler.compile(&request).unwrap();
+        check_shared_position(&output, !fragment_only, true);
+        let expected = usize::from(!fragment_only);
+
+        let hlsl = output.get(Target::Hlsl).unwrap().text().unwrap();
+        for (entry, stage) in [("vs", "vs"), ("fs", "ps")] {
+            if fragment_only && entry == "vs" {
+                continue;
+            }
+            if let Ok(dxc) = &dxc {
+                dxc.compile(hlsl, entry, &format!("{stage}_6_0"), &[])
+                    .unwrap();
+            }
+            #[cfg(windows)]
+            redslang::dxc::Fxc::load()
+                .unwrap()
+                .compile(hlsl, entry, &format!("{stage}_5_1"))
+                .unwrap();
+        }
+
+        let words: Vec<_> = output
+            .get(Target::Spirv)
+            .unwrap()
+            .code
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        // OpDecorate <id> Invariant must target BuiltIn Position, never FragCoord.
+        let invariants: Vec<_> = words
+            .windows(3)
+            .filter(|w| w[0] == (3 << 16 | 71) && w[2] == 18)
+            .map(|w| w[1])
+            .collect();
+        assert_eq!(invariants.len(), expected);
+        for id in invariants {
+            assert!(words.windows(4).any(|w| w == [4 << 16 | 71, id, 11, 0]));
+        }
+    }
+}
+
 #[test]
 fn vertex_clip_vector_becomes_one_array_on_metal_and_wgsl() {
     for source in [VERTEX, VERTEX_WITH_OUT] {

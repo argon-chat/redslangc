@@ -785,3 +785,35 @@ fn qualified_names_reach_nested_fields_and_buffer_elements() {
         }
     }
 }
+
+#[test]
+fn implementing_matches_the_whole_quoted_module_name() {
+    let mut compiler = Compiler::new().unwrap();
+    let dir = std::env::temp_dir().join(format!("redslang-include-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["game/test", "sk.color", "game/ui/test"] {
+        let source = format!(
+            r#"module "{name}";
+            __include "part";
+            [shader("fragment")] float4 main() : SV_Target {{ return color(); }}"#
+        );
+        let part = format!(r#"implementing "{name}"; float4 color() {{ return 1; }}"#);
+        let request = || {
+            Request::new("test.slang", &source)
+                .module_name(name)
+                .target(Target::Hlsl)
+        };
+        compiler
+            .compile(&request().file("part.slang", part.as_bytes()))
+            .unwrap();
+        std::fs::write(dir.join("part.slang"), &part).unwrap();
+        compiler.compile(&request().search_path(&dir)).unwrap();
+        let other = request().file("part.slang", part.replace(name, "other/test"));
+        let Err(Error::Compile { diagnostics, .. }) = compiler.compile(&other) else {
+            panic!("accepted an implementation of another module");
+        };
+        assert!(diagnostics.items.iter().any(|d| d.code == Some(30502)));
+    }
+    std::fs::remove_file(dir.join("part.slang")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

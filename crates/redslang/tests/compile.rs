@@ -607,25 +607,42 @@ fn declarations_list_the_files_a_module_includes() {
     let list = |json: &str, module: &str| -> Value {
         let json: Value = serde_json::from_str(json).unwrap();
         let modules = json["modules"].as_array().unwrap();
-        let found = modules.iter().find(|m| m["file"].as_str().unwrap().ends_with(module));
+        let found = modules
+            .iter()
+            .find(|m| m["file"].as_str().unwrap().ends_with(module));
         found.unwrap_or_else(|| panic!("{module}: {json}"))["declarations"].clone()
     };
     let check = |declarations: &Value| {
         let named = |list: &Value, name: &str| -> Value {
-            let mut found = list.as_array().unwrap().iter().filter(|d| d["name"] == name);
-            let one = found.next().unwrap_or_else(|| panic!("no {name}: {declarations}"));
+            let mut found = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["name"] == name);
+            let one = found
+                .next()
+                .unwrap_or_else(|| panic!("no {name}: {declarations}"));
             assert!(found.next().is_none(), "{name} twice: {declarations}");
             one.clone()
         };
         assert_eq!(declarations.as_array().unwrap().len(), 3, "{declarations}");
         named(declarations, "IShape");
         let val = named(&named(declarations, "game")["children"], "val");
-        assert_eq!((&val["visibility"], &val["line"]), (&"public".into(), &3.into()));
-        assert!(val["file"].as_str().unwrap().ends_with("part.slang"), "{val}");
+        assert_eq!(
+            (&val["visibility"], &val["line"]),
+            (&"public".into(), &3.into())
+        );
+        assert!(
+            val["file"].as_str().unwrap().ends_with("part.slang"),
+            "{val}"
+        );
         let shape = named(declarations, "Box");
         assert_eq!(shape["visibility"], "internal");
         assert_eq!(shape["conformances"], serde_json::json!(["IShape"]));
-        assert!(shape["file"].as_str().unwrap().ends_with("nested.slang"), "{shape}");
+        assert!(
+            shape["file"].as_str().unwrap().ends_with("nested.slang"),
+            "{shape}"
+        );
         named(&shape["children"], "side");
     };
 
@@ -634,7 +651,15 @@ fn declarations_list_the_files_a_module_includes() {
         .declarations(true)
         .file("game/part.slang", part)
         .file("game/nested.slang", nested);
-    check(&list(compiler.compile(&own).unwrap().declarations.as_deref().unwrap(), "api.slang"));
+    check(&list(
+        compiler
+            .compile(&own)
+            .unwrap()
+            .declarations
+            .as_deref()
+            .unwrap(),
+        "api.slang",
+    ));
 
     let imported = Request::new("user.slang", user)
         .target(Target::Wgsl)
@@ -642,7 +667,15 @@ fn declarations_list_the_files_a_module_includes() {
         .file("game/api.slang", source)
         .file("game/part.slang", part)
         .file("game/nested.slang", nested);
-    check(&list(compiler.compile(&imported).unwrap().declarations.as_deref().unwrap(), "api.slang"));
+    check(&list(
+        compiler
+            .compile(&imported)
+            .unwrap()
+            .declarations
+            .as_deref()
+            .unwrap(),
+        "api.slang",
+    ));
 }
 
 #[test]

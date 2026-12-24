@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.1 (2026-12-24)
 
 - `--declarations` lists what the files a module `__include`s declare, under that module and each
   with its own `file`. They were left out.

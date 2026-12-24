@@ -836,3 +836,65 @@ fn duplicate_declared_modules_fail_before_linking() {
     let out = run_with_stdin(&["--request", "-"], &request.to_string());
     assert!(out.status.success(), "{}", json(&out));
 }
+
+fn server() -> std::process::Child {
+    redslangc()
+        .arg("--serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn send(child: &mut std::process::Child, bytes: &[u8]) -> Value {
+    use std::io::Read;
+    let input = child.stdin.as_mut().unwrap();
+    input
+        .write_all(&(bytes.len() as u32).to_le_bytes())
+        .unwrap();
+    input.write_all(bytes).unwrap();
+    let output = child.stdout.as_mut().unwrap();
+    let mut length = [0; 4];
+    output.read_exact(&mut length).unwrap();
+    let mut buf = vec![0; u32::from_le_bytes(length) as usize];
+    output.read_exact(&mut buf).unwrap();
+    serde_json::from_slice(&buf).unwrap()
+}
+
+fn request(child: &mut std::process::Child, value: &Value) -> Value {
+    send(child, &serde_json::to_vec(value).unwrap())
+}
+
+#[test]
+fn serve_isolates_requests_and_recovers_from_bad_frames() {
+    let mut child = server();
+    let source = format!("// 🍀 {{}}\n{SHADER}");
+    let good =
+        serde_json::json!({"source":source,"dxc":"elsewhere","file":{"unused":"\u{4}\0\0\0"}});
+    let first = request(&mut child, &good);
+    assert_eq!(first["ok"], true, "{first}");
+    for bad in [&[4, 0, 0, 0, b'{', b'}'][..], b"", b"{}", b"\xff"] {
+        assert_eq!(send(&mut child, bad)["error"]["code"], 2);
+    }
+    let invalid = serde_json::json!({"source":SHADER,"target":["hlsl:nonexistent"]});
+    assert_eq!(request(&mut child, &invalid)["error"]["code"], 3);
+    let broken = request(&mut child, &serde_json::json!({"source":"bad !!!"}));
+    assert_eq!(broken["ok"], false);
+    assert!(broken["messages"].is_array());
+    assert_eq!(request(&mut child, &good), first);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn serve_rejects_truncated_headers_and_bodies() {
+    for truncated in [&[5, 0][..], &[5, 0, 0, 0, b'{']] {
+        let mut child = server();
+        child.stdin.take().unwrap().write_all(truncated).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+}

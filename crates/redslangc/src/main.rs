@@ -30,16 +30,20 @@ const EXIT_TOOL_ERROR: u8 = 3;
 /// blobs per entry point, translated by naga for a given pipeline layout.
 ///
 /// Exit status: 0 success, 1 the shader has errors, 2 bad arguments, 3 anything else.
-#[derive(Parser, Debug)]
+#[derive(Parser, Clone, Debug)]
 #[command(name = "redslangc")]
 struct Cli {
+    /// Read and write length-prefixed JSON requests and responses until EOF.
+    #[arg(long, exclusive = true)]
+    serve: bool,
+
     /// Source file; `-` or nothing reads stdin.
     input: Option<PathBuf>,
 
     /// Read the source and the options that shape the compile as JSON from FILE (`-` for stdin).
     ///
     /// The keys are `source` (required) and the long names of the options below: `source-name`,
-    /// `module`, `import` and `file` (objects from NAME or PATH to the contents), `target`,
+    /// `module`, `dxc`, `import` and `file` (objects from NAME or PATH to the contents), `target`,
     /// `include`, `define` and `entry` (arrays), `matrix-layout`, `optimization`, `debug`,
     /// `no-line-directives`, `warnings-as-errors`, `wgsl-reflection`, `declarations`, `interface`
     /// (an array) and `codegen` (the --codegen
@@ -230,6 +234,7 @@ impl FromStr for Mapping {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct JsonRequest {
+    dxc: Option<PathBuf>,
     source: Option<String>,
     codegen: Option<CodegenRequest>,
     source_name: Option<String>,
@@ -283,13 +288,23 @@ struct Sources {
 }
 
 struct Failure {
+    fatal: bool,
     code: u8,
     message: String,
 }
 
 impl Failure {
+    fn compiler(error: &Error) -> Self {
+        Self {
+            fatal: matches!(error, Error::Slang { .. }),
+            code: EXIT_TOOL_ERROR,
+            message: error.to_string(),
+        }
+    }
+
     fn usage(message: impl Into<String>) -> Failure {
         Failure {
+            fatal: false,
             code: EXIT_USAGE,
             message: message.into(),
         }
@@ -299,6 +314,7 @@ impl Failure {
 impl From<String> for Failure {
     fn from(message: String) -> Failure {
         Failure {
+            fatal: false,
             code: EXIT_TOOL_ERROR,
             message,
         }
@@ -326,10 +342,73 @@ fn main() -> ExitCode {
 }
 
 fn run(mut cli: Cli) -> Result<u8, Failure> {
+    if cli.serve {
+        return serve(&cli);
+    }
     let (sources, codegen) = match cli.request.clone() {
         Some(path) => read_request(&mut cli, &path)?,
         None => (read_sources(&cli)?, read_codegen(&cli)?),
     };
+    let (code, json) = execute(cli, sources, codegen, &mut None)?;
+    if let Some(value) = json {
+        print_json(&value)?;
+    }
+    Ok(code)
+}
+
+fn serve(defaults: &Cli) -> Result<u8, Failure> {
+    let mut compiler = None;
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut header = [0; 4];
+    loop {
+        if input.read(&mut header[..1]).map_err(|e| e.to_string())? == 0 {
+            return Ok(0);
+        }
+        input
+            .read_exact(&mut header[1..])
+            .map_err(|e| format!("truncated request length: {e}"))?;
+        let length = u32::from_le_bytes(header);
+        let mut bytes = Vec::new();
+        input
+            .by_ref()
+            .take(u64::from(length))
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() != length as usize {
+            return Err("truncated request body".to_owned().into());
+        }
+
+        let mut cli = defaults.clone();
+        let result = parse_request(&mut cli, &bytes)
+            .and_then(|(sources, codegen)| execute(cli, sources, codegen, &mut compiler));
+        let (value, fatal) = match result {
+            Ok((_, Some(value))) => (value, false),
+            Ok((_, None)) => unreachable!("serve has no file output"),
+            Err(e) => (
+                json!({"ok":false, "error":{"code":e.code, "message":e.message}}),
+                e.fatal,
+            ),
+        };
+        let response = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+        let len = u32::try_from(response.len()).map_err(|_| "response exceeds 4 GiB".to_owned())?;
+        output
+            .write_all(&len.to_le_bytes())
+            .and_then(|_| output.write_all(&response))
+            .and_then(|_| output.flush())
+            .map_err(|e| format!("writing response: {e}"))?;
+        if fatal {
+            return Ok(EXIT_TOOL_ERROR);
+        }
+    }
+}
+
+fn execute(
+    mut cli: Cli,
+    sources: Sources,
+    codegen: Option<CodegenRequest>,
+    compiler: &mut Option<Compiler>,
+) -> Result<(u8, Option<Value>), Failure> {
     let codegen = codegen
         .map(|c| {
             let (parse, request) = c.resolve(cli.dxc.clone()).map_err(Failure::usage)?;
@@ -369,8 +448,7 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
                 "messages": [],
                 "codegen": value,
             });
-            print_json(&out)?;
-            return Ok(if ok { 0 } else { EXIT_COMPILE_ERROR });
+            return Ok((if ok { 0 } else { EXIT_COMPILE_ERROR }, Some(out)));
         }
     }
     let source = sources.source.expect("checked above");
@@ -438,7 +516,10 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
         request = request.entry_point(entry.clone());
     }
 
-    let mut compiler = Compiler::new().map_err(|e| e.to_string())?;
+    let compiler = match compiler {
+        Some(compiler) => compiler,
+        None => compiler.insert(Compiler::new().map_err(|e| Failure::compiler(&e))?),
+    };
     let json_mode = cli.output.is_none() && cli.out_dir.is_none();
     let result = compiler.compile(&request);
 
@@ -452,7 +533,7 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
                 json_failure(&cli, diagnostics, declarations.as_deref()),
                 EXIT_COMPILE_ERROR,
             ),
-            Err(other) => return Err(other.to_string().into()),
+            Err(other) => return Err(Failure::compiler(other)),
         };
         if let Some((wgsl, parse, request)) = &codegen {
             let generated = match (&result, wgsl) {
@@ -471,18 +552,17 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
             }
             value["codegen"] = generated;
         }
-        print_json(&value)?;
         if let Ok(output) = &result {
             write_reflection(&cli, output)?;
         }
-        return Ok(code);
+        return Ok((code, Some(value)));
     }
 
     let output = match result {
         Ok(output) => output,
         Err(Error::Compile { diagnostics, .. }) => {
             eprint!("{}", diagnostics.raw);
-            return Ok(EXIT_COMPILE_ERROR);
+            return Ok((EXIT_COMPILE_ERROR, None));
         }
         Err(other) => return Err(other.to_string().into()),
     };
@@ -501,7 +581,7 @@ fn run(mut cli: Cli) -> Result<u8, Failure> {
         }
     }
     write_reflection(&cli, &output)?;
-    Ok(0)
+    Ok((0, None))
 }
 
 fn read_stdin() -> Result<String, String> {
@@ -574,8 +654,15 @@ fn read_request(cli: &mut Cli, path: &Path) -> Result<(Sources, Option<CodegenRe
     } else {
         read_text(path)?
     };
+    parse_request(cli, text.as_bytes())
+}
+
+fn parse_request(
+    cli: &mut Cli,
+    bytes: &[u8],
+) -> Result<(Sources, Option<CodegenRequest>), Failure> {
     let r: JsonRequest =
-        serde_json::from_str(&text).map_err(|e| Failure::usage(format!("--request: {e}")))?;
+        serde_json::from_slice(bytes).map_err(|e| Failure::usage(format!("--request: {e}")))?;
     if r.source.is_none() && r.codegen.as_ref().is_none_or(|c| c.wgsl.is_none()) {
         return Err(Failure::usage(
             "--request: `source` is required unless `codegen` has `wgsl`",
@@ -583,6 +670,9 @@ fn read_request(cli: &mut Cli, path: &Path) -> Result<(Sources, Option<CodegenRe
     }
     if !r.target.is_empty() {
         cli.targets = r.target;
+    }
+    if r.dxc.is_some() {
+        cli.dxc = r.dxc;
     }
     cli.include = r.include;
     cli.defines = r.define;

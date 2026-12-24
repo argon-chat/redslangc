@@ -70,6 +70,19 @@ The exit status is 0 on success, 1 when the shader has errors (the JSON still sa
 bad arguments and 3 for everything else. `redslangc --help` lists every option; the matrix layout
 defaults to row-major and can be changed with `--matrix-layout column-major`.
 
+### Persistent mode
+
+Run `redslangc --serve` on its own. Send the same JSON objects as `--request` on stdin.
+In both directions each frame starts with a four-byte unsigned little-endian length and
+contains exactly that many bytes of UTF-8 JSON. Read one response from stdout per request.
+The optional `"dxc"` string selects the DXC library or directory for that request, overriding
+`--dxc` when using `--request`. Each compile has its own Slang session in a shared global session.
+
+A shader error returns the usual JSON with `ok: false`. Bad requests and tool failures return
+`{"ok":false,"error":{"code":2,"message":"..."}}` with exit code 2 or 3. Continue after a bad
+request. A Slang exception ends the process after the error response. Restart on a nonzero exit
+or incomplete response. Closing stdin between frames exits successfully. A partial frame is an error.
+
 ## Library
 
 ```rust

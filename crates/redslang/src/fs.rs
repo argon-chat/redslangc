@@ -396,13 +396,9 @@ impl Resolver<'_> {
 
 // E00001 covers both import and __include. Its location points at the operand.
 fn is_include(source: &[u8], line: u32, column: Option<u32>) -> bool {
-    let mut offset = 0;
-    for part in source
-        .split_inclusive(|&c| c == b'\n')
-        .take(line.saturating_sub(1) as usize)
-    {
-        offset += part.len();
-    }
+    let offset = line_starts(source)
+        .nth(line.saturating_sub(1) as usize)
+        .unwrap_or(source.len());
     let end = (offset + column.unwrap_or(1).saturating_sub(1) as usize).min(source.len());
     let mut include = false;
     let mut i = 0;
@@ -422,27 +418,91 @@ fn is_include(source: &[u8], line: u32, column: Option<u32>) -> bool {
     include
 }
 
+fn after_newline(bytes: &[u8], i: usize) -> usize {
+    match (bytes[i], bytes.get(i + 1)) {
+        (b'\r', Some(b'\n')) | (b'\n', Some(b'\r')) => i + 2,
+        _ => i + 1,
+    }
+}
+
+fn line_starts(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(0), |&start| {
+        let end = bytes[start..]
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))?;
+        Some(after_newline(bytes, start + end))
+    })
+}
+
+fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i) == Some(&b'\\') && matches!(bytes.get(i + 1), Some(b'\r' | b'\n')) {
+        i = after_newline(bytes, i + 1);
+    }
+    i
+}
+
+fn skip_comment(bytes: &[u8], slash: usize) -> Option<usize> {
+    let mut i = skip_continuations(bytes, slash + 1);
+    match bytes.get(i)? {
+        b'/' => {
+            i = skip_continuations(bytes, i + 1);
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                i = skip_continuations(bytes, i + 1);
+            }
+            Some(i)
+        }
+        b'*' => {
+            i += 1;
+            while i < bytes.len() {
+                let star = bytes[i] == b'*';
+                i = skip_continuations(bytes, i + 1);
+                if star && bytes.get(i) == Some(&b'/') {
+                    return Some(i + 1);
+                }
+            }
+            Some(i)
+        }
+        _ => None,
+    }
+}
+
 fn skip_comment_or_literal(bytes: &[u8], mut i: usize) -> Option<usize> {
     match bytes[i] {
-        b'/' if bytes.get(i + 1) == Some(&b'/') => {
-            while i < bytes.len() && bytes[i] != b'\n' {
+        b'/' => skip_comment(bytes, i),
+        b'R' if bytes.get(i + 1) == Some(&b'"')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
+        {
+            i += 2;
+            let start = i;
+            while i < bytes.len() && !matches!(bytes[i], b'(' | b'"') {
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'(') {
+                return None;
+            }
+            let delimiter = &bytes[start..i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b')'
+                    && bytes[i + 1..]
+                        .strip_prefix(delimiter)
+                        .is_some_and(|tail| tail.starts_with(b"\""))
+                {
+                    return Some(i + delimiter.len() + 2);
+                }
                 i += 1;
             }
             Some(i)
         }
-        b'/' if bytes.get(i + 1) == Some(&b'*') => {
-            i += 2;
-            while i + 1 < bytes.len() && &bytes[i..i + 2] != b"*/" {
-                i += 1;
-            }
-            Some(i + 2)
-        }
         quote @ (b'"' | b'\'') => {
-            i += 1;
-            while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
-                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            i = skip_continuations(bytes, i + 1);
+            while i < bytes.len() && bytes[i] != quote && !matches!(bytes[i], b'\n' | b'\r') {
+                if bytes[i] == b'\\' {
+                    i = skip_continuations(bytes, i + 1);
+                }
+                i = skip_continuations(bytes, i + 1);
             }
-            Some(i + usize::from(bytes.get(i) == Some(&quote)))
+            Some((i + usize::from(bytes.get(i) == Some(&quote))).min(bytes.len()))
         }
         _ => None,
     }
@@ -465,11 +525,16 @@ pub(crate) fn check_depth(path: &str, bytes: &[u8]) -> Option<String> {
                 directive = Some((depth, operators));
                 (depth, operators) = (0, 0);
             }
-            b'\n' if directive.is_some() => {
-                let line = bytes[..i].strip_suffix(b"\r").unwrap_or(&bytes[..i]);
-                if !line.ends_with(b"\\") {
-                    (depth, operators) = directive.take().unwrap();
+            b'\\' if matches!(bytes.get(i + 1), Some(b'\r' | b'\n')) => {
+                i = skip_continuations(bytes, i);
+                continue;
+            }
+            b'\n' | b'\r' => {
+                if let Some(saved) = directive.take() {
+                    (depth, operators) = saved;
                 }
+                i = after_newline(bytes, i);
+                continue;
             }
             b'(' | b'[' | b'{' => {
                 depth += 1;
@@ -486,13 +551,9 @@ pub(crate) fn check_depth(path: &str, bytes: &[u8]) -> Option<String> {
             _ => {}
         }
         if depth > LIMIT || operators > LIMIT {
-            let prefix = &bytes[..i];
-            let line = 1 + prefix.iter().filter(|&&b| b == b'\n').count();
-            let column = 1 + prefix
-                .rsplit(|&b| b == b'\n')
-                .next()
-                .unwrap_or_default()
-                .len();
+            let (index, start) = line_starts(&bytes[..i]).enumerate().last().unwrap();
+            let line = index + 1;
+            let column = i - start + 1;
             return Some(format!(
                 "{path}({line},{column}): error: nesting or expression exceeds {LIMIT} levels or operators; split the expression\n"
             ));
@@ -526,6 +587,32 @@ pub(crate) fn normalize(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_follows_comment_splices_and_raw_string_delimiters() {
+        let deep = "(".repeat(2049);
+        for nl in ["\r", "\n", "\r\n", "\n\r"] {
+            let comment = format!("// comment \\{nl}{deep}{nl}");
+            assert!(check_depth("test", comment.as_bytes()).is_none());
+            let closed = format!("/* comment *\\{nl}/{deep}");
+            assert!(
+                check_depth("test", closed.as_bytes())
+                    .unwrap()
+                    .starts_with("test(2,")
+            );
+            let include = format!("// \\{nl}import{nl}__include \"gone\";");
+            assert!(is_include(include.as_bytes(), 3, Some(11)));
+            let imports = format!("// comment{nl}import a;");
+            assert_eq!(
+                resolution_context(&imports),
+                resolution_context("import a;")
+            );
+        }
+        let raw = format!("R\"tag(\"\n)other\"{deep}import hidden;)tag\"");
+        assert!(check_depth("test", raw.as_bytes()).is_none());
+        assert_eq!(resolution_context(&raw), resolution_context(""));
+        assert!(check_depth("test", format!("{raw}{deep}").as_bytes()).is_some());
+    }
 
     #[test]
     fn import_context_ignores_body_edits_and_tracks_lookup_order() {

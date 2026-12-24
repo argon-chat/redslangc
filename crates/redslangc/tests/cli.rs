@@ -1225,3 +1225,22 @@ fn cached_disk_imports_recheck_sources_and_higher_priority_probes() {
     assert_eq!(shadow["dependencies"].as_array().unwrap().len(), 1);
     assert!(child.wait_with_output().unwrap().status.success());
 }
+
+#[test]
+fn depth_limit_counts_one_logical_directive_at_a_time() {
+    let mut child = server();
+    let definitions: String = (0..1200)
+        .map(|i| format!("#define K{i} (1.0) // constant\n"))
+        .collect();
+    let valid = serde_json::json!({"source":format!("{definitions}\n{SHADER}")});
+    let v = request(&mut child, &valid);
+    assert_eq!(v["ok"], true, "{v}");
+    for continuation in ["\\\n", "\\\r\n"] {
+        let terms = "1+".repeat(1100);
+        let source = format!("#define SUM {terms}{continuation}{terms}1\n{SHADER}");
+        let v = request(&mut child, &serde_json::json!({"source":source}));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["messages"][0]["line"], 2);
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+}

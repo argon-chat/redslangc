@@ -275,14 +275,26 @@ fn is_include(source: &[u8], line: u32, column: Option<u32>) -> bool {
 pub(crate) fn check_depth(path: &str, bytes: &[u8]) -> Option<String> {
     const LIMIT: usize = 2048;
     let (mut depth, mut operators) = (0usize, 0usize);
+    let mut directive = None;
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
         match c {
+            b'#' if directive.is_none() => {
+                directive = Some((depth, operators));
+                (depth, operators) = (0, 0);
+            }
+            b'\n' if directive.is_some() => {
+                let line = bytes[..i].strip_suffix(b"\r").unwrap_or(&bytes[..i]);
+                if !line.ends_with(b"\\") {
+                    (depth, operators) = directive.take().unwrap();
+                }
+            }
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
+                continue;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 i += 2;

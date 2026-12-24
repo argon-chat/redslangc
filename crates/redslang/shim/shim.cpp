@@ -32,6 +32,7 @@ static_assert(
 extern "C" {
 
 typedef int32_t (*rs_read_fn)(void* user, const char* path, const uint8_t** data, size_t* len);
+typedef uint8_t (*rs_cached_fn)(void* user, const char* path);
 typedef void (*rs_sink_fn)(void* user, uint32_t kind, size_t index, const void* data, size_t len);
 
 enum : uint32_t {
@@ -84,6 +85,8 @@ struct rs_request {
     const char* const* interfaces;
     size_t interface_count;
     rs_read_fn read;
+    // True for a module the caller answered with IR.
+    rs_cached_fn cached;
     void* read_user;
 };
 
@@ -216,7 +219,7 @@ void json_float(std::string& out, float f) {
     for (int i = 0; i < n; ++i) out += text[i] == ',' ? '.' : text[i];
 }
 
-// The declarations of the modules a compile loaded, as JSON: each declaration's kind, name, where
+// The declarations of a module a compile loaded, as JSON: each declaration's kind, name, where
 // it is written, its user-defined attributes in the shape Slang's reflection JSON gives them, a
 // variable's type, and which of the requested interfaces a struct conforms to.
 class Declarations {
@@ -230,21 +233,14 @@ public:
         }
     }
 
-    std::string modules() {
-        out_ = "{\"modules\":[";
-        SlangInt count = session_->getLoadedModuleCount();
-        for (SlangInt i = 0; i < count; ++i) {
-            slang::IModule* module = session_->getLoadedModule(i);
-            if (i) out_ += ',';
-            out_ += "{\"name\":";
-            json_string(out_, module->getName());
-            out_ += ",\"file\":";
-            json_string(out_, module->getFilePath());
-            out_ += ",\"declarations\":";
-            children(module->getModuleReflection());
-            out_ += '}';
-        }
-        out_ += "]}";
+    std::string module(slang::IModule* module) {
+        out_ = "{\"name\":";
+        json_string(out_, module->getName());
+        out_ += ",\"file\":";
+        json_string(out_, module->getFilePath());
+        out_ += ",\"declarations\":";
+        children(module->getModuleReflection());
+        out_ += '}';
         return std::move(out_);
     }
 
@@ -516,7 +512,7 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         const char* name = decl ? decl->getName() : nullptr;
         if (!name || !*name) continue;
         const char* path = loaded->getFilePath();
-        if (req.dynamic_dispatch) {
+        if (req.dynamic_dispatch && !req.cached(req.read_user, path)) {
             // __include adds a locationless container with the file's declarations below it.
             auto record = [&](const char* file, size_t line, size_t column) {
                 sink.text(RS_MODULE, line, std::string(file) + '\0' + name + '\0' + std::to_string(column));
@@ -549,7 +545,15 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         diag.setNull();
         slang::ProgramLayout* layout = req.interface_count ? module->getLayout(0, diag.writeRef()) : nullptr;
         sink.blob(RS_DIAGNOSTICS, 0, diag);
-        sink.text(RS_DECLARATIONS, 0, Declarations(session, layout, req).modules());
+        Declarations declarations(session, layout, req);
+        for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i) {
+            auto loaded = session->getLoadedModule(i);
+            const char* path = loaded->getFilePath();
+            std::string text = (path ? path : "") + std::string(1, '\0');
+            // A module loaded from IR has no locations. The caller has its text from the compile that made the IR.
+            if (!req.cached(req.read_user, path)) text += declarations.module(loaded);
+            sink.text(RS_DECLARATIONS, i, text);
+        }
     }
 
     std::vector<ComPtr<slang::IEntryPoint>> entries;

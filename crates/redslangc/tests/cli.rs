@@ -1098,7 +1098,9 @@ public float run(bool b) { return pick(b).eval(); }"#;
     assert_eq!(error["ok"], false);
     assert_eq!(error["messages"][0]["severity"], "error");
     input["dynamic-dispatch-prefix"] = serde_json::json!(["else."]);
-    assert_eq!(request(&mut child, &input), off);
+    let filtered = request(&mut child, &input);
+    assert_eq!(filtered["wgsl"], off["wgsl"]);
+    assert_eq!(filtered["messages"], off["messages"]);
     assert!(child.wait_with_output().unwrap().status.success());
     let direct = r#"interface IModel { float eval(); }
 struct A : IModel { float eval() { return 1; } }
@@ -1133,8 +1135,12 @@ IModel pick(bool b) { if (b) return A(); return B(); }
 
 fn cold_and_warm(child: &mut std::process::Child, input: &Value) -> Value {
     let cold = json(&run_with_stdin(&["--request", "-"], &input.to_string()));
-    assert_eq!(request(child, input), cold);
-    assert_eq!(request(child, input), cold);
+    for _ in 0..2 {
+        let mut warm = request(child, input);
+        let cache = warm.as_object_mut().unwrap().remove("cache").unwrap();
+        assert_eq!(cache["state"] == "skipped", cache["reason"].is_string());
+        assert_eq!(warm, cold);
+    }
     cold
 }
 

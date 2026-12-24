@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 
-use crate::{DebugInfo, Diagnostics, Request, Target};
+use crate::{DebugInfo, Diagnostic, Diagnostics, Request, Target};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Trace {
@@ -111,6 +111,8 @@ pub(crate) struct Graph {
     trace: Trace,
     ir: HashMap<String, Vec<u8>>,
     declarations: HashMap<String, String>,
+    /// What checking the modules reported.
+    diagnostics: String,
 }
 
 impl Graph {
@@ -218,6 +220,7 @@ impl ModuleCache {
             .iter()
             .map(|(k, v)| k.len() + v.len())
             .sum::<usize>()
+            + resolver.checked.len()
             + resolver.disk.keys().map(String::len).sum::<usize>()
             + ir.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
             + trace
@@ -244,6 +247,7 @@ impl ModuleCache {
             trace: trace.clone(),
             ir,
             declarations,
+            diagnostics: resolver.checked.clone(),
         };
         (size <= MAX_BYTES && graph.files() <= MAX_FILES).then_some(graph)
     }
@@ -267,6 +271,11 @@ pub(crate) struct Resolver<'a> {
     files: HashMap<String, Vec<u8>>,
     disk: HashMap<String, Vec<u8>>,
     roots: Vec<PathBuf>,
+    main: String,
+    /// The main source can move its own diagnostics to other files.
+    main_spans_files: bool,
+    /// What checking the main source and its imports reported.
+    pub(crate) checked: String,
     pub(crate) trace: Trace,
     pub(crate) error: Option<String>,
 }
@@ -283,6 +292,9 @@ impl Resolver<'_> {
             binaries: BTreeSet::new(),
             disk: HashMap::new(),
             roots: Vec::new(),
+            main: String::new(),
+            main_spans_files: false,
+            checked: String::new(),
             trace: Trace::default(),
             error: None,
         }
@@ -291,6 +303,13 @@ impl Resolver<'_> {
     pub(crate) fn for_request(request: &Request) -> Self {
         let mut resolver = Self::new(&request.files);
         resolver.roots = request.search_paths.clone();
+        resolver.main = normalize(&request.source_name);
+        resolver.main_spans_files = request.source.contains("__include")
+            || request
+                .source
+                .split('#')
+                .skip(1)
+                .any(|directive| directive.trim_start().starts_with("line"));
         if let Some(dir) = Path::new(&request.source_name).parent() {
             resolver.roots.push(dir.to_owned());
         }
@@ -309,6 +328,23 @@ impl Resolver<'_> {
 
     pub fn used_ir(&self) -> bool {
         !self.served.is_empty()
+    }
+
+    /// The first diagnostic of `checked` that an edit of the main source could change.
+    pub fn own_diagnostic(&self) -> Option<Diagnostic> {
+        if self.checked.is_empty() {
+            return None;
+        }
+        let mut items = Diagnostics::parse(self.checked.clone()).items;
+        let own = items.iter().position(|d| {
+            self.main_spans_files || d.file.as_ref().is_none_or(|f| normalize(f) == self.main)
+        })?;
+        Some(items.swap_remove(own))
+    }
+
+    /// What checking the modules of the graph in use reported.
+    pub fn kept_diagnostics(&self) -> &str {
+        self.graph.map_or("", |(_, graph)| &graph.diagnostics)
     }
 
     pub fn is_cached(&self, path: &str) -> bool {
@@ -697,6 +733,7 @@ mod tests {
     fn cache_evicts_the_least_recently_used_graph() {
         let graph = |key| Graph {
             declarations: HashMap::new(),
+            diagnostics: String::new(),
             key,
             size: MAX_BYTES / 2,
             memory: 0,

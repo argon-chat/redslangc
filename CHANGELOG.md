@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.3 (2026-12-24)
+
+- The import cache of `redslangc --serve` keeps modules that compile with warnings and returns
+  the warnings with their locations. One such module turned the cache off for every shader
+  that imports it.
+- When a diagnostic keeps a request from the cache, `reason` names it. Rust callers read it from
+  `Compiler::uncached_diagnostic`.
+
 ## 0.10.2 (2026-12-24)
 
 - `redslangc --serve` uses its import cache for requests with `declarations` or

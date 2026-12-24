@@ -114,12 +114,14 @@ non-numeric macro values use source compilation to avoid missing macro-generated
 WGSL can use the cache by default. To cache combinations of HLSL, WGSL, Metal, GLSL,
 DXIL and DXBC, use `--no-line-directives` (`"no-line-directives":true`). `declarations` are kept
 with the IR, except when the request names an `interface`. Debug information uses source.
-The compiler also falls back to source for diagnostics that need locations, which includes
+Warnings about imported modules are kept too. The compiler also falls back to source for
+diagnostics that need locations: warnings about the main source, those of code generation and
 every dynamic dispatch site, even one outside `dynamic-dispatch-prefix`.
 
 Each compile response says what the cache did in `cache`: `{"state":"hit","reason":null}` when
 every import came from it, `miss` when the imports were compiled and kept, and `skipped` with the
-`reason` when they were compiled and not kept.
+`reason` when they were compiled and not kept. When a diagnostic is the reason, it is named with
+its file and line.
 
 A shader error returns the usual JSON with `ok: false`. Bad requests and tool failures return
 `{"ok":false,"error":{"code":2,"message":"..."}}` with exit code 2 or 3. Continue after a bad

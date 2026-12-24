@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::Mutex;
 
-use crate::diagnostics::{Diagnostics, DispatchModules};
+use crate::diagnostics::{Diagnostic, Diagnostics, DispatchModules};
 use crate::dxc::{Dxc, Fxc};
 use crate::error::Error;
 use crate::fs::{ModuleCache, Resolver, Trace};
@@ -80,6 +80,7 @@ pub struct Compiler {
     global: *mut c_void,
     trace: Trace,
     cache_use: CacheUse,
+    uncached: Option<Diagnostic>,
     cache: ModuleCache,
 }
 
@@ -149,6 +150,7 @@ impl Compiler {
             global,
             trace: Trace::default(),
             cache_use: CacheUse::Skipped(UNCACHED),
+            uncached: None,
             cache: ModuleCache::default(),
         })
     }
@@ -199,8 +201,16 @@ impl Compiler {
         self.cache_use
     }
 
+    /// The diagnostic that kept the last [`compile_cached`](Compiler::compile_cached) from the cache.
+    pub fn uncached_diagnostic(&self) -> Option<&Diagnostic> {
+        self.uncached
+            .as_ref()
+            .filter(|_| self.cache_use == CacheUse::Skipped(DIAGNOSTICS))
+    }
+
     fn run(&mut self, request: &Request, cache: CacheMode) -> Result<Output, Error> {
         self.trace = Trace::default();
+        self.uncached = None;
         self.cache_use = CacheUse::Skipped(if cache == CacheMode::Off {
             UNCACHED
         } else {
@@ -340,6 +350,7 @@ impl Compiler {
             interface_count: interfaces.len(),
             read: read_callback,
             cached: cached_callback,
+            keep: keep_callback,
             read_user: (&raw mut resolver).cast(),
         };
 
@@ -366,11 +377,18 @@ impl Compiler {
         };
 
         collected.diagnostics = Diagnostics::without_spirv_opt(collected.diagnostics);
+        let own = resolver.own_diagnostic();
         // E40100 is a locationless entry-point rename emitted at code generation.
-        let reusable = collected
-            .diagnostics
-            .lines()
-            .all(|line| line.starts_with("warning[E40100]:"));
+        let rename = |line: &str| line.starts_with("warning[E40100]:");
+        let later = collected.diagnostics.strip_prefix(&resolver.checked);
+        let reusable = own.is_none() && later.is_some_and(|text| text.lines().all(rename));
+        if !resolver.used_ir() && !reusable {
+            let later = later.unwrap_or(&collected.diagnostics).to_owned();
+            self.uncached = own.or_else(|| {
+                let items = Diagnostics::parse(later).items;
+                items.into_iter().find(|d| d.code != Some(40100))
+            });
+        }
         let mut matched = None;
         let mut captured = None;
         if resolver.used_ir() {
@@ -384,6 +402,9 @@ impl Compiler {
                     // A partial hit requires a new source trace.
                     return self.compile_inner(request, CacheMode::Capture);
                 }
+                collected
+                    .diagnostics
+                    .insert_str(0, resolver.kept_diagnostics());
             }
         } else if let Some(key) = key {
             if result == sys::RS_OK && reusable {
@@ -643,6 +664,17 @@ unsafe extern "C" fn cached_callback(user: *mut c_void, path: *const c_char) -> 
         resolver
             .is_cached(&CStr::from_ptr(path).to_string_lossy())
             .into()
+    }
+}
+
+unsafe extern "C" fn keep_callback(user: *mut c_void, text: *const c_char, len: usize) -> u8 {
+    // SAFETY: as for `read_callback`; `text` points at `len` bytes.
+    unsafe {
+        let resolver = &mut *user.cast::<Resolver>();
+        let bytes = std::slice::from_raw_parts(text.cast::<u8>(), len);
+        let text = String::from_utf8_lossy(bytes);
+        resolver.checked = text.trim_end_matches('\0').to_owned();
+        resolver.own_diagnostic().is_none().into()
     }
 }
 
@@ -914,6 +946,35 @@ mod tests {
             .target(Target::Wgsl);
         compiler.compile_cached(&request).unwrap();
         assert!(matches!(compiler.cache_use(), CacheUse::Skipped(_)));
+    }
+
+    #[test]
+    fn warnings_of_cached_modules_are_kept() {
+        let mut compiler = Compiler::new().unwrap();
+        let mut run = |expression: &str, leaf: &str, hit: bool| {
+            let request = shader("import top;", expression)
+                .file(
+                    "top.slang",
+                    "import leaf; public float f(float x){ int i = x; return i + g(x); }
+                    [deprecated(\"no\")] public float old(){ return 1; }",
+                )
+                .file("leaf.slang", format!("public float g(float x){{ {leaf} }}"))
+                .target(Target::Wgsl);
+            let output = compare(&mut compiler, &request, hit);
+            compiler.compile_cached(&request).unwrap();
+            let uncached = compiler.uncached_diagnostic().cloned();
+            (output.diagnostics.items.len(), uncached)
+        };
+        let leaf = "int i = x, j = x; return i + j;";
+        assert_eq!(run("f(p.x)", leaf, false), (3, None));
+        assert_eq!(run("f(p.y)", leaf, true), (3, None));
+        let (count, diagnostic) = run("f(p.x) + old()", leaf, false);
+        let diagnostic = diagnostic.unwrap();
+        assert_eq!((count, diagnostic.code), (4, Some(31200)));
+        assert_eq!(diagnostic.file.as_deref(), Some("edited.slang"));
+        assert_eq!(run("f(p.z)", leaf, true), (3, None));
+        assert_eq!(run("f(p.z)", "return x;", false), (1, None));
+        assert_eq!(run("f(p.w)", "return x;", true), (1, None));
     }
 
     #[test]

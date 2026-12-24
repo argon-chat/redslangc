@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub(crate) struct Resolver {
     files: HashMap<String, Vec<u8>>,
     last_read: Vec<u8>,
+    pub(crate) error: Option<String>,
 }
 
 impl Resolver {
@@ -16,6 +17,7 @@ impl Resolver {
                 .map(|(p, b)| (normalize(p), b.clone()))
                 .collect(),
             last_read: Vec::new(),
+            error: None,
         }
     }
 
@@ -27,14 +29,22 @@ impl Resolver {
     /// hides `<name>` in every other directory.
     pub(crate) fn read(&mut self, path: &str) -> Option<&[u8]> {
         let key = normalize(path);
-        if self.files.contains_key(&key) {
-            return self.files.get(&key).map(Vec::as_slice);
+        let bytes = if let Some(bytes) = self.files.get(&key) {
+            bytes
+        } else {
+            if self.shadows(&key) {
+                return None;
+            }
+            self.last_read = std::fs::read(path).ok()?;
+            &self.last_read
+        };
+        if !key.ends_with(".slang-module") {
+            if let Some(error) = check_depth(path, bytes) {
+                self.error = Some(error);
+                return None;
+            }
         }
-        if self.shadows(&key) {
-            return None;
-        }
-        self.last_read = std::fs::read(path).ok()?;
-        Some(&self.last_read)
+        Some(bytes)
     }
 
     fn shadows(&self, key: &str) -> bool {
@@ -47,6 +57,63 @@ impl Resolver {
         }
         false
     }
+}
+
+// Slang recurses both while parsing nested expressions and while walking left-deep trees.
+pub(crate) fn check_depth(path: &str, bytes: &[u8]) -> Option<String> {
+    const LIMIT: usize = 2048;
+    let (mut depth, mut operators) = (0usize, 0usize);
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && &bytes[i..i + 2] != b"*/" {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != c && bytes[i] != b'\n' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if c == b'{' {
+                    operators = 0;
+                } else {
+                    operators += 1;
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b';' | b',' => operators = 0,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'<' | b'>' | b'!' | b'~' | b'&' | b'|'
+            | b'^' | b'?' | b'.' => operators += 1,
+            _ => {}
+        }
+        if depth > LIMIT || operators > LIMIT {
+            let prefix = &bytes[..i];
+            let line = 1 + prefix.iter().filter(|&&b| b == b'\n').count();
+            let column = 1 + prefix
+                .rsplit(|&b| b == b'\n')
+                .next()
+                .unwrap_or_default()
+                .len();
+            return Some(format!(
+                "{path}({line},{column}): error: nesting or expression exceeds {LIMIT} levels or operators; split the expression\n"
+            ));
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The key a path is stored and looked up under: forward slashes, no `.` or empty segments.

@@ -898,3 +898,37 @@ fn serve_rejects_truncated_headers_and_bodies() {
         assert!(out.stdout.is_empty());
     }
 }
+
+#[test]
+fn empty_and_deep_sources_have_locations_and_leave_server_usable() {
+    let mut child = server();
+    let nested = |n| {
+        format!(
+            "float f() {{\nreturn {}1{}; }}",
+            "(".repeat(n),
+            ")".repeat(n)
+        )
+    };
+    let chain = |n| format!("float f() {{\nreturn {}1; }}", "1+".repeat(n));
+    for source in [String::new(), nested(10000), chain(10000)] {
+        let v = request(&mut child, &serde_json::json!({"source":source}));
+        assert_eq!(v["ok"], false);
+        let d = &v["messages"][0];
+        assert_eq!(d["file"], "shader.slang");
+        assert!(d["line"].is_number() && d["column"].is_number());
+    }
+    let bad = request(
+        &mut child,
+        &serde_json::json!({"source":"import x;", "import":{"x":nested(10000)}}),
+    );
+    assert_eq!(bad["messages"][0]["file"], "x.slang");
+    for source in [
+        nested(1000),
+        chain(1000),
+        format!("/* {} */\n{SHADER}", "(".repeat(10000)),
+    ] {
+        let v = request(&mut child, &serde_json::json!({"source":source}));
+        assert_eq!(v["ok"], true, "{v}");
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+}

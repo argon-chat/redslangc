@@ -124,6 +124,22 @@ impl Compiler {
 
     /// Compiles `request` for each of its targets.
     pub fn compile(&mut self, request: &Request) -> Result<Output, Error> {
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, || self.compile_inner(request))
+                .map_err(|e| Error::Slang {
+                    call: "starting compiler thread",
+                    code: -1,
+                    message: e.to_string(),
+                })?;
+            worker
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })
+    }
+
+    fn compile_inner(&mut self, request: &Request) -> Result<Output, Error> {
         if request.targets.is_empty() {
             return Err(Error::InvalidInput("no targets requested".into()));
         }
@@ -149,6 +165,20 @@ impl Compiler {
             if let Some(Err(message)) = spec.glsl_level() {
                 return Err(Error::InvalidInput(message));
             }
+        }
+        let error = if request.source.trim().is_empty() {
+            Some(format!(
+                "{}(1,1): error: source is empty\n",
+                request.source_name
+            ))
+        } else {
+            crate::fs::check_depth(&request.source_name, request.source.as_bytes())
+        };
+        if let Some(raw) = error {
+            return Err(Error::Compile {
+                diagnostics: Diagnostics::parse(raw),
+                declarations: None,
+            });
         }
         let strings = Strings::new(request)?;
         let targets: Vec<sys::RsTarget> = request
@@ -233,6 +263,12 @@ impl Compiler {
             )
         };
 
+        if let Some(raw) = resolver.error {
+            return Err(Error::Compile {
+                diagnostics: Diagnostics::parse(raw),
+                declarations: None,
+            });
+        }
         collected.diagnostics = Diagnostics::without_spirv_opt(collected.diagnostics);
         match result {
             sys::RS_OK => {}

@@ -862,7 +862,10 @@ fn invariant_vertex_position_survives_each_backend() {
         r#"struct Out { invariant float4 p : SV_Position; };
 [shader("vertex")] Out vs(float4 pos : POSITION) { Out o; o.p = pos; return o; }"#,
         r#"[shader("vertex")] void vs(float4 pos : POSITION, invariant out float4 p : SV_Position) { p = pos; }"#,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|s| [s.to_owned(), s.replace("SV_Position", "SV_Position0")])
+    {
         let request = Request::new("position.slang", source)
             .target(Target::Wgsl)
             .target(Target::Hlsl)
@@ -908,6 +911,12 @@ fn invariant_vertex_position_survives_each_backend() {
 fn invariant_requires_a_vertex_position_output() {
     for source in [
         r#"struct Invalid { invariant float value; }; [shader("compute")][numthreads(1,1,1)] void main() {}"#,
+        r#"struct V { invariant float4 p : SV_Position; };
+            [shader("compute")][numthreads(1,1,1)] void main(V v) {}"#,
+        r#"struct V { invariant float4 p : SV_Position; };
+            [shader("fragment")] float4 fs(V v[1]) : SV_Target { return v[0].p; }"#,
+        r#"struct V { invariant float4 p : SV_Position; };
+            [shader("compute")][numthreads(1,1,1)] void main(V v[1][1]) {}"#,
         r#"[shader("fragment")] float4 fs(invariant float4 p : SV_Position) : SV_Target { return p; }"#,
         r#"[shader("vertex")] void vs(invariant out float4 p : TEXCOORD0) { p = 1; }"#,
     ] {

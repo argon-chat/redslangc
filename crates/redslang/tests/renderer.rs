@@ -103,6 +103,70 @@ fn validate(output: &Output, capabilities: Capabilities) -> &str {
 }
 
 #[test]
+fn shared_position_is_invariant_only_on_vertex_output() {
+    let source = include_str!("fixtures/invariant.slang");
+    let mut compiler = Compiler::new().unwrap();
+    let dxc = redslang::dxc::Dxc::load();
+    if let Err(message) = &dxc {
+        skip("dxc", message);
+    }
+    for fragment_only in [false, true] {
+        let mut request = Request::new("invariant.slang", source)
+            .target(Target::Wgsl)
+            .target(Target::Hlsl.with_profile("sm_5_1"))
+            .target(Target::Metal)
+            .target(Target::Spirv);
+        if fragment_only {
+            request = request.entry_point("fs");
+        }
+        let output = compiler.compile(&request).unwrap();
+        let wgsl = validate(&output, Capabilities::empty());
+        let expected = usize::from(!fragment_only);
+        assert_eq!(wgsl.matches("@invariant").count(), expected, "{wgsl}");
+        assert!(wgsl.contains("@fragment"));
+        let msl = output.get(Target::Metal).unwrap().text().unwrap();
+        assert_eq!(msl.matches("[[invariant]]").count(), expected, "{msl}");
+        if metal::unavailable().is_none() {
+            metal::compile(msl).unwrap_or_else(|e| panic!("{e}\n{msl}"));
+        }
+
+        let hlsl = output.get(Target::Hlsl).unwrap().text().unwrap();
+        for (entry, stage) in [("vs", "vs"), ("fs", "ps")] {
+            if fragment_only && entry == "vs" {
+                continue;
+            }
+            if let Ok(dxc) = &dxc {
+                dxc.compile(hlsl, entry, &format!("{stage}_6_0"), &[])
+                    .unwrap();
+            }
+            #[cfg(windows)]
+            redslang::dxc::Fxc::load()
+                .unwrap()
+                .compile(hlsl, entry, &format!("{stage}_5_1"))
+                .unwrap();
+        }
+
+        let words: Vec<_> = output
+            .get(Target::Spirv)
+            .unwrap()
+            .code
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        // OpDecorate <id> Invariant must target BuiltIn Position, never FragCoord.
+        let invariants: Vec<_> = words
+            .windows(3)
+            .filter(|w| w[0] == (3 << 16 | 71) && w[2] == 18)
+            .map(|w| w[1])
+            .collect();
+        assert_eq!(invariants.len(), expected);
+        for id in invariants {
+            assert!(words.windows(4).any(|w| w == [4 << 16 | 71, id, 11, 0]));
+        }
+    }
+}
+
+#[test]
 fn vertex_clip_vector_becomes_one_array_on_metal_and_wgsl() {
     for source in [VERTEX, VERTEX_WITH_OUT] {
         let output = compile(source);

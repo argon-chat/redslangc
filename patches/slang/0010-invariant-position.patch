@@ -3,7 +3,9 @@ Subject: [PATCH 10] Support invariant vertex position outputs
 
 Accept invariant on SV_Position fields and out parameters. Preserve it
 across output packing and scalarization and emit the target's position
-qualifier independently of Slang's precise arithmetic decoration.
+qualifier independently of Slang's precise arithmetic decoration. Keep
+the qualifier off fragment inputs of a shared struct. For combined GLSL
+guard stage-specific declarations so each stage sees a single main.
 
 Applied to Slang v2026.23.1.
 
@@ -26,10 +28,34 @@ index facdd9a..6bd3d2b 100644
  FIDDLE()
  class PreciseModifier : public Modifier
 diff --git a/source/slang/emission/slang-emit-glsl.cpp b/source/slang/emission/slang-emit-glsl.cpp
-index 3039443..ef8eb45 100644
+index 3039443..10ca545 100644
 --- a/source/slang/emission/slang-emit-glsl.cpp
 +++ b/source/slang/emission/slang-emit-glsl.cpp
-@@ -1272,6 +1272,10 @@ void GLSLSourceEmitter::_maybeEmitGLSLBuiltin(IRGlobalParam* var, UnownedStringS
+@@ -103,12 +103,23 @@ void GLSLSourceEmitter::beforeComputeEmitActions(IRModule* module)
+         getSink());
+ 
+     Index pushConstantBlockCount = 0;
++    Index entryCount = 0;
++    bool invariantPosition = false;
++    bool hasFragment = false;
+     for (auto globalInst : module->getGlobalInsts())
+     {
++        if (auto entry = globalInst->findDecoration<IREntryPointDecoration>())
++        {
++            entryCount++;
++            hasFragment |= entry->getProfile().getStage() == Stage::Fragment;
++        }
++        if (as<IRGlobalParam>(globalInst) && globalInst->findDecoration<IRInvariantDecoration>())
++            invariantPosition = true;
+         if (as<IRGlobalParam>(globalInst) && isPushConstantBlockByLayout(globalInst))
+             pushConstantBlockCount++;
+     }
+     m_hasMultiplePushConstantBlocks = pushConstantBlockCount > 1;
++    m_guardInvariantPair = invariantPosition && hasFragment && entryCount == 2;
+ 
+     IRBuilder builder(module);
+     for (auto globalInst : module->getGlobalInsts())
+@@ -1272,6 +1283,10 @@ void GLSLSourceEmitter::_maybeEmitGLSLBuiltin(IRGlobalParam* var, UnownedStringS
          emitType(varType, getName(var));
          m_writer->emit(";\n\n");
      }
@@ -40,6 +66,49 @@ index 3039443..ef8eb45 100644
      else if (name == "gl_ClipDistance")
      {
          // Is this an output? We do not need to define input.
+@@ -2244,6 +2259,21 @@ static bool isSSBOInternalStructType(IRInst* inst)
+ 
+ void GLSLSourceEmitter::emitGlobalInstImpl(IRInst* inst)
+ {
++    // A linked invariant pair needs separate main functions and stage-local varying locations.
++    bool guarded = false;
++    if (m_guardInvariantPair)
++    {
++        auto entries = getReferencingEntryPoints(m_referencingEntryPoints, inst);
++        if (entries && entries->getCount() == 1)
++        {
++            auto entry = (*entries->begin())->findDecoration<IREntryPointDecoration>();
++            m_writer->emit(entry->getProfile().getStage() == Stage::Vertex
++                               ? "#ifdef GL_VERTEX_SHADER\n"
++                               : "#ifdef GL_FRAGMENT_SHADER\n");
++            guarded = true;
++        }
++    }
++
+     switch (inst->getOp())
+     {
+     case kIROp_PtrType:
+@@ -2258,6 +2288,8 @@ void GLSLSourceEmitter::emitGlobalInstImpl(IRInst* inst)
+         Super::emitGlobalInstImpl(inst);
+         break;
+     }
++    if (guarded)
++        m_writer->emit("#endif\n");
+ }
+ 
+ bool GLSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOuterPrec)
+diff --git a/source/slang/emission/slang-emit-glsl.h b/source/slang/emission/slang-emit-glsl.h
+index afae19a..49f8e5b 100644
+--- a/source/slang/emission/slang-emit-glsl.h
++++ b/source/slang/emission/slang-emit-glsl.h
+@@ -187,6 +187,7 @@ protected:
+     // Whether the module declares more than one push-constant block, in which case
+     // `emitParameterGroupImpl` omits the unused ones.
+     bool m_hasMultiplePushConstantBlocks = false;
++    bool m_guardInvariantPair = false;
+ 
+     RefPtr<ShaderExtensionTracker> m_glslExtensionTracker;
+ };
 diff --git a/source/slang/emission/slang-emit-hlsl.cpp b/source/slang/emission/slang-emit-hlsl.cpp
 index e0810f3..1e301b8 100644
 --- a/source/slang/emission/slang-emit-hlsl.cpp
@@ -135,10 +204,20 @@ index 8142d08..a67afcd 100644
          // Keep that qualifier on the resulting output address so the SPIR-V backend
          // can trace the values stored into it after the original declaration is gone.
 diff --git a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
-index 5c28a4e..1f20bf7 100644
+index 5c28a4e..960323c 100644
 --- a/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
 +++ b/source/slang/ir-passes/slang-ir-legalize-varying-params.cpp
-@@ -3852,6 +3852,8 @@ private:
+@@ -3190,6 +3190,9 @@ private:
+                     builder.getModule(),
+                     field->getKey(),
+                     fieldParam);
++                // An invariant position belongs to the vertex output, even on a shared struct.
++                if (auto invariant = fieldParam->findDecoration<IRInvariantDecoration>())
++                    invariant->removeAndDeallocate();
+ 
+                 // Remove the semantic info from the original struct, but only if
+                 // the struct is not used as a return type of another entry point.
+@@ -3852,6 +3855,8 @@ private:
              // step 3a
              auto newKey = builder.createStructKey();
              flattenNestedStructsTransferKeyDecorations(newKey, oldKey);
@@ -212,10 +291,18 @@ index d296fb5..0624d39 100644
      _makeParseModifier("shared", parseSharedModifier),
      _makeParseModifier("groupshared", getSyntaxClass<HLSLGroupSharedModifier>()),
 diff --git a/source/slang/semantic-checking/slang-check-modifier.cpp b/source/slang/semantic-checking/slang-check-modifier.cpp
-index 9ffe0b2..3a66d63 100644
+index 9ffe0b2..d628dd7 100644
 --- a/source/slang/semantic-checking/slang-check-modifier.cpp
 +++ b/source/slang/semantic-checking/slang-check-modifier.cpp
-@@ -1654,6 +1654,7 @@ ASTNodeType getModifierConflictGroupKind(ASTNodeType modifierType)
+@@ -2,6 +2,7 @@
+ #include "core/slang-char-util.h"
+ #include "slang-check-impl.h"
+ #include "slang-check-portable-ray-tracing.h"
++#include "slang/layout-and-binding/slang-parameter-binding.h"
+ #include "slang/slang-rich-diagnostics.h"
+ 
+ // This file implements semantic checking behavior for
+@@ -1654,6 +1655,7 @@ ASTNodeType getModifierConflictGroupKind(ASTNodeType modifierType)
      case ASTNodeType::RayPayloadWriteSemantic:
      case ASTNodeType::GloballyCoherentModifier:
      case ASTNodeType::PreciseModifier:
@@ -223,7 +310,7 @@ index 9ffe0b2..3a66d63 100644
      case ASTNodeType::IntrinsicOpModifier:
      case ASTNodeType::InlineModifier:
      case ASTNodeType::HLSLExportModifier:
-@@ -1843,6 +1844,9 @@ bool isModifierAllowedOnDecl(bool isGLSLInput, ASTNodeType modifierType, Decl* d
+@@ -1843,6 +1845,9 @@ bool isModifierAllowedOnDecl(bool isGLSLInput, ASTNodeType modifierType, Decl* d
      case ASTNodeType::ExportedModifier:
          return as<ImportDecl>(decl);
  
@@ -233,14 +320,17 @@ index 9ffe0b2..3a66d63 100644
      case ASTNodeType::ConstModifier:
      case ASTNodeType::HLSLStaticModifier:
      // ConstExprModifier is intentionally allowed on VarDeclBase (in addition to
-@@ -2661,6 +2665,13 @@ void SemanticsVisitor::checkModifiers(ModifiableSyntaxNode* syntaxNode)
+@@ -2661,6 +2666,16 @@ void SemanticsVisitor::checkModifiers(ModifiableSyntaxNode* syntaxNode)
      // install the new list of modifiers on the declaration
      syntaxNode->modifiers.first = resultModifiers;
  
 +    if (auto invariant = syntaxNode->findModifier<InvariantModifier>())
 +    {
 +        auto semantic = syntaxNode->findModifier<HLSLSimpleSemantic>();
-+        if (!semantic || !semantic->name.getContent().caseInsensitiveEquals(toSlice("sv_position")))
++        UnownedStringSlice name, index;
++        if (semantic)
++            splitNameAndIndex(semantic->name.getContent(), name, index);
++        if (!semantic || !name.caseInsensitiveEquals(toSlice("sv_position")))
 +            getSink()->diagnose(Diagnostics::InvalidInvariant{.location = invariant->loc});
 +    }
 +
@@ -248,21 +338,67 @@ index 9ffe0b2..3a66d63 100644
      // binding layout qualifiers are processed first.
      if (auto glslOffsetAttribute = syntaxNode->findModifier<GLSLOffsetLayoutAttribute>())
 diff --git a/source/slang/semantic-checking/slang-check-shader.cpp b/source/slang/semantic-checking/slang-check-shader.cpp
-index 4cb7056..5f4f74d 100644
+index 4cb7056..d88d4d6 100644
 --- a/source/slang/semantic-checking/slang-check-shader.cpp
 +++ b/source/slang/semantic-checking/slang-check-shader.cpp
-@@ -609,6 +609,11 @@ static void validateSystemValueSemantic(
+@@ -513,14 +513,15 @@ static void validateSystemValueSemantic(
+     SemanticDirection direction,
+     Scope* scope,
+     CapabilitySet* outInferredCaps,
+-    UInt recursionDepth = 0)
++    UInt recursionDepth = 0,
++    bool insideArray = false)
+ {
+     if (!decl)
+         return;
+ 
+     if (recursionDepth >= kMaxSystemValueSemanticRecursionDepth)
+     {
+-        if (sink)
++        if (sink && !insideArray)
+         {
+             Diagnostics::MaximumTypeNestingLevelExceeded diag = {};
+             diag.location = _getTypeNestingDiagnosticPosForDecl(decl);
+@@ -585,8 +586,11 @@ static void validateSystemValueSemantic(
+ 
+     auto astBuilder = visitor->getASTBuilder();
+ 
+-    // If the type is a struct, recursively validate semantics on all fields
+-    if (auto declRefType = as<DeclRefType>(type))
++    // Inspect array elements for invariant fields without changing checks on other semantics.
++    Type* aggregate = type;
++    while (auto array = as<ArrayExpressionType>(aggregate))
++        aggregate = unwrapConditionalType(array->getElementType());
++    if (auto declRefType = as<DeclRefType>(aggregate))
+     {
+         if (auto structDeclRef = declRefType->getDeclRef().as<StructDecl>())
+         {
+@@ -602,14 +606,23 @@ static void validateSystemValueSemantic(
+                     direction,
+                     scope,
+                     outInferredCaps,
+-                    recursionDepth + 1);
++                    recursionDepth + 1,
++                    insideArray || aggregate != type);
+             }
+         }
+     }
  
      // Check if this decl has a system value semantic to validate
      auto semantic = decl->findModifier<HLSLSimpleSemantic>();
+-    if (!semantic)
 +    if (auto invariant = decl->findModifier<InvariantModifier>())
 +    {
-+        if (stage != Stage::Vertex || direction != SemanticDirection::Output)
++        bool vertexOutput = stage == Stage::Vertex && direction == SemanticDirection::Output;
++        bool fragmentField = stage == Stage::Fragment && direction == SemanticDirection::Input &&
++                             recursionDepth > 0;
++        if (insideArray || (!vertexOutput && !fragmentField))
 +            sink->diagnose(Diagnostics::InvalidInvariant{.location = invariant->loc});
 +    }
-     if (!semantic)
++    if (insideArray || !semantic)
          return;
  
+     validateSystemValueSemanticForType(
 diff --git a/source/slang/slang-diagnostics.lua b/source/slang/slang-diagnostics.lua
 index edf9824..e56ffd1 100644
 --- a/source/slang/slang-diagnostics.lua

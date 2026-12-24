@@ -72,6 +72,25 @@ fn compile(source: &str, profile: &str, entry: &str) -> Result<(String, Value), 
 }
 
 #[test]
+fn shared_position_is_invariant_only_in_the_vertex_stage() {
+    let source = include_str!("fixtures/invariant.slang");
+    let mut compiler = Compiler::new().unwrap();
+    let program = Request::new("invariant.slang", source).target(Target::Glsl);
+    let linked = compiler.compile(&program).unwrap();
+    let combined = linked.get(Target::Glsl).unwrap().text().unwrap();
+    assert!(combined.contains("invariant gl_Position;"));
+    for (entry, stage) in [("vs", "vert"), ("fs", "frag")] {
+        validate(combined, stage);
+        let request = program.clone().entry_point(entry);
+        let output = compiler.compile(&request).unwrap();
+        let code = output.get(Target::Glsl).unwrap().text().unwrap();
+        assert_eq!(code.contains("invariant gl_Position;"), entry == "vs");
+        assert!(!code.contains("invariant gl_FragCoord"));
+        validate(code, stage);
+    }
+}
+
+#[test]
 fn every_level_passes_the_validator() {
     for profile in GlslLevel::PROFILES {
         let level = GlslLevel::from_profile(Some(profile)).unwrap();

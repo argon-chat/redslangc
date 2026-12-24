@@ -336,7 +336,15 @@ VertexOutput vs(float4 position : POSITION) {
 
 The parameter form is `invariant out float4 p : SV_Position`. This emits WGSL `@invariant`,
 GLSL `invariant gl_Position;`, SPIR-V `Invariant`, Metal `[[invariant]]` and HLSL `precise`.
-The qualifier is independent of Slang's `precise` arithmetic modifier.
+A fragment shader can take the same struct as input. The guarantee applies to the vertex
+output. The indexed spelling `SV_Position0` works too. Direct fragment parameters and arrays
+of position structs cannot be marked `invariant`. The qualifier is independent of Slang's
+`precise` arithmetic modifier.
+
+When plain GLSL contains a vertex shader with an invariant position and its fragment shader,
+compile the source once for each stage. The generated guards use `GL_VERTEX_SHADER` and
+`GL_FRAGMENT_SHADER`, which glslang defines for the selected stage. Selecting one entry
+with `--entry` produces standalone GLSL without these guards.
 
 ### C++ compute kernels
 

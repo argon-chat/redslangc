@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1 (2026-12-24)
+
+- `--declarations` lists what the files a module `__include`s declare, under that module and each
+  with its own `file`. They were left out.
+
 ## 0.10.0 (2026-12-24)
 
 - `redslangc --serve` answers many requests in one process. Each message in both directions is

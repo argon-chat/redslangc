@@ -321,7 +321,8 @@ For example, `extension orbit.Circle : orbit.ITag {}` has `"name": "orbit.Circle
 `"conformances": ["orbit.ITag"]` in the module declaring the extension. A generic declaration
 keeps its `generic` kind and includes the inner struct, interface or extension in `children`.
 
-`file`, `line` and `column` point at the declaration. `userAttribs` are the user-defined attributes, with
+`file`, `line` and `column` point at the declaration; a module lists those of the files it
+`__include`s among its own. `userAttribs` are the user-defined attributes, with
 their arguments: integer expressions evaluated, strings, and float literals (Slang does not fold
 a float expression, which reads as `null`). Built-in attributes, whatever name a module gives
 them, are not listed. A

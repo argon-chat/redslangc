@@ -1,5 +1,5 @@
 From: redslangc <redslangc@users.noreply.github.com>
-Subject: [PATCH 11] Use the prelude inline hint for C++ compute workhorses
+Subject: [PATCH 12] Use the prelude inline hint for C++ compute workhorses
 
 Let C++ hosts inline the invocation into the group loop by defining
 SLANG_FORCE_INLINE. Leave exported entry point signatures alone.

@@ -1,5 +1,5 @@
 From: redslangc <redslangc@users.noreply.github.com>
-Subject: [PATCH 10] Support invariant vertex position outputs
+Subject: [PATCH 11] Support invariant vertex position outputs
 
 Accept invariant on SV_Position fields and out parameters. Preserve it
 across output packing and scalarization and emit the target's position

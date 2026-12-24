@@ -1,5 +1,5 @@
 From: redslangc <redslangc@users.noreply.github.com>
-Subject: [PATCH 9a] Preserve shared WGSL varying field decorations during flattening
+Subject: [PATCH 10] Preserve shared WGSL varying field decorations during flattening
 
 Clone nested field decorations so flattening one entry point leaves the
 semantics intact for subsequent entries that share the same struct.

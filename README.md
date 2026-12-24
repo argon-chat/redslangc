@@ -66,6 +66,19 @@ to its layout. `reflection` still describes the first target. `--no-reflection` 
 keys null. `diagnostics` holds the compiler text and `messages` the same diagnostics parsed
 into `severity`, `file`, `line`, `column`, `code` and `message`.
 
+Every shader result, including a failed compile, has three arrays for dependency tracking.
+They are empty for standalone WGSL code generation.
+
+- `dependencies` lists the files read besides the main source, sorted by name and path.
+  An entry such as `{"name":"sk/math.slang","path":null}` uses the requested file name
+  with forward slashes. Files supplied in memory have a null path. A disk file has an
+  absolute path, with the search root omitted from its name.
+- `missing` lists unresolved files, for example
+  `{"name":"shared.h","kind":"#include","file":"shader.slang","line":3}`.
+  The kind is `import`, `__include` or `#include`. Lines start at one.
+- `probed` lists absolute paths of failed disk lookups, excluding `.slang-module` probes.
+  Watch these for higher-priority files that could change resolution.
+
 The exit status is 0 on success, 1 when the shader has errors (the JSON still says why), 2 for
 bad arguments and 3 for everything else. `redslangc --help` lists every option; the matrix layout
 defaults to row-major and can be changed with `--matrix-layout column-major`.

@@ -932,3 +932,53 @@ fn empty_and_deep_sources_have_locations_and_leave_server_usable() {
     }
     assert!(child.wait_with_output().unwrap().status.success());
 }
+
+#[test]
+fn files_and_probes_cover_imports_and_both_include_kinds() {
+    use serde_json::json;
+    let dir = TempDir::new("files");
+    let file = dir.0.join("disk.slang");
+    std::fs::write(&file, "module disk; public float gain(){return 1;}").unwrap();
+    let mut child = server();
+    let input = json!({
+        "source":"module root; __include \"part.slang\";\n#include \"config.h\"\nimport disk; import m;",
+        "include":[dir.0.join("first"),dir.0],
+        "file":{"part.slang":"implementing root;", "config.h":"#define K 2", "unused.h":"bad"},
+        "import":{"m":"module m;"}
+    });
+    let v = request(&mut child, &input);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        v["dependencies"],
+        json!([
+            {"name":"config.h","path":null},{"name":"disk.slang","path":file},
+            {"name":"m.slang","path":null},{"name":"part.slang","path":null}
+        ])
+    );
+    assert_eq!(v["missing"], json!([]));
+    let probes = v["probed"].as_array().unwrap();
+    assert!(probes.contains(&json!(dir.0.join("first").join("disk.slang"))));
+    assert!(probes.iter().all(|p| {
+        let path = p.as_str().unwrap();
+        Path::new(path).is_absolute() && !path.ends_with(".slang-module")
+    }));
+    for (directive, kind, name) in [
+        ("import foo.bar;", "import", "foo/bar.slang"),
+        ("__include \"missing.slang\";", "__include", "missing.slang"),
+        ("#include \"missing.h\"", "#include", "missing.h"),
+    ] {
+        let v = request(
+            &mut child,
+            &json!({"source":"import m;","import":{"m":format!("module m;\n{directive}")}}),
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["dependencies"], json!([{"name":"m.slang","path":null}]));
+        assert_eq!(
+            v["missing"],
+            json!([{"name":name,"kind":kind,"file":"m.slang","line":2}]),
+            "{v}"
+        );
+        assert!(!v["probed"].as_array().unwrap().is_empty());
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+}

@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use crate::diagnostics::Diagnostics;
 use crate::dxc::{Dxc, Fxc};
 use crate::error::Error;
-use crate::fs::Resolver;
+use crate::fs::{Resolver, Trace};
 use crate::gl::{add_reflection, cross_compile};
 use crate::reflection::repair_json;
 use crate::request::{DebugInfo, MatrixLayout, Optimization, Request, Target, TargetSpec};
@@ -77,6 +77,7 @@ impl Output {
 /// session, so requests never see each other's modules.
 pub struct Compiler {
     global: *mut c_void,
+    trace: Trace,
 }
 
 impl std::fmt::Debug for Compiler {
@@ -119,11 +120,36 @@ impl Compiler {
                 message: String::new(),
             });
         }
-        Ok(Compiler { global })
+        Ok(Compiler {
+            global,
+            trace: Trace::default(),
+        })
+    }
+
+    /// Files read by the last compile as (requested path, absolute disk path or None for memory).
+    pub fn dependencies(&self) -> impl Iterator<Item = (&str, Option<&std::path::Path>)> {
+        self.trace
+            .dependencies
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_deref()))
+    }
+
+    /// Unsuccessful source lookups on disk during the last compile.
+    pub fn probed(&self) -> impl Iterator<Item = &std::path::Path> {
+        self.trace.probed.iter().map(|p| p.as_path())
+    }
+
+    /// Unresolved files in the last compile as (name, directive, referring file, line).
+    pub fn missing(&self) -> impl Iterator<Item = (&str, &str, &str, u32)> {
+        self.trace
+            .missing
+            .iter()
+            .map(|(name, kind, file, line)| (name.as_str(), *kind, file.as_str(), *line))
     }
 
     /// Compiles `request` for each of its targets.
     pub fn compile(&mut self, request: &Request) -> Result<Output, Error> {
+        self.trace = Trace::default();
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .stack_size(64 * 1024 * 1024)
@@ -213,7 +239,7 @@ impl Compiler {
         let interfaces: Vec<*const c_char> =
             strings.interfaces.iter().map(|s| s.as_ptr()).collect();
 
-        let mut resolver = Resolver::new(&request.files);
+        let mut resolver = Resolver::for_request(request);
         let raw = sys::RsRequest {
             source_name: strings.source_name.as_ptr(),
             module_name: strings.module_name.as_ptr(),
@@ -263,6 +289,7 @@ impl Compiler {
             )
         };
 
+        self.trace = std::mem::take(&mut resolver.trace);
         if let Some(raw) = resolver.error {
             return Err(Error::Compile {
                 diagnostics: Diagnostics::parse(raw),
@@ -288,8 +315,11 @@ impl Compiler {
                         ));
                     }
                 }
+                let diagnostics = Diagnostics::parse(raw);
+                resolver.record_missing(request, &diagnostics);
+                self.trace.missing = resolver.trace.missing;
                 return Err(Error::Compile {
-                    diagnostics: Diagnostics::parse(raw),
+                    diagnostics,
                     declarations: collected.declarations,
                 });
             }

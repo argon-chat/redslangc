@@ -446,6 +446,9 @@ fn execute(
                 "reflections": null,
                 "diagnostics": "",
                 "messages": [],
+                "dependencies": [],
+                "missing": [],
+                "probed": [],
                 "codegen": value,
             });
             return Ok((if ok { 0 } else { EXIT_COMPILE_ERROR }, Some(out)));
@@ -535,6 +538,14 @@ fn execute(
             ),
             Err(other) => return Err(Failure::compiler(other)),
         };
+        value["dependencies"] = Value::Array(
+            compiler
+                .dependencies()
+                .map(|(name, path)| json!({"name":name,"path":path}))
+                .collect(),
+        );
+        value["missing"] = Value::Array(compiler.missing().map(|(name,kind,file,line)| json!({"name":name,"kind":kind,"file":file,"line":line})).collect());
+        value["probed"] = json!(compiler.probed().collect::<Vec<_>>());
         if let Some((wgsl, parse, request)) = &codegen {
             let generated = match (&result, wgsl) {
                 (Ok(_), Some(wgsl)) => Some(generate(wgsl, parse, request)?),

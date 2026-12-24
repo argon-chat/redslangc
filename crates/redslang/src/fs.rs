@@ -1,11 +1,23 @@
 //! What Slang reads when it resolves `import` and `#include`: in-memory files first, the real
 //! disk otherwise (through `std::fs`, which handles non-ASCII paths on every platform).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use crate::{Diagnostics, Request};
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(crate) struct Trace {
+    pub dependencies: BTreeSet<(String, Option<PathBuf>)>,
+    pub probed: BTreeSet<PathBuf>,
+    pub missing: Vec<(String, &'static str, String, u32)>,
+}
 
 pub(crate) struct Resolver {
     files: HashMap<String, Vec<u8>>,
-    last_read: Vec<u8>,
+    disk: HashMap<String, Vec<u8>>,
+    roots: Vec<PathBuf>,
+    pub(crate) trace: Trace,
     pub(crate) error: Option<String>,
 }
 
@@ -16,9 +28,20 @@ impl Resolver {
                 .iter()
                 .map(|(p, b)| (normalize(p), b.clone()))
                 .collect(),
-            last_read: Vec::new(),
+            disk: HashMap::new(),
+            roots: Vec::new(),
+            trace: Trace::default(),
             error: None,
         }
+    }
+
+    pub(crate) fn for_request(request: &Request) -> Self {
+        let mut resolver = Self::new(&request.files);
+        resolver.roots = request.search_paths.clone();
+        if let Some(dir) = Path::new(&request.source_name).parent() {
+            resolver.roots.push(dir.to_owned());
+        }
+        resolver
     }
 
     /// The bytes at `path`; valid until the next call.
@@ -30,13 +53,30 @@ impl Resolver {
     pub(crate) fn read(&mut self, path: &str) -> Option<&[u8]> {
         let key = normalize(path);
         let bytes = if let Some(bytes) = self.files.get(&key) {
+            self.trace.dependencies.insert((key.clone(), None));
             bytes
         } else {
             if self.shadows(&key) {
                 return None;
             }
-            self.last_read = std::fs::read(path).ok()?;
-            &self.last_read
+            let absolute = std::path::absolute(path).ok()?;
+            let Ok(bytes) = std::fs::read(path) else {
+                if !key.ends_with(".slang-module") {
+                    self.trace.probed.insert(absolute);
+                }
+                return None;
+            };
+            let name = self
+                .roots
+                .iter()
+                .filter(|root| !root.as_os_str().is_empty())
+                .find_map(|root| Path::new(path).strip_prefix(root).ok())
+                .map_or_else(
+                    || key.clone(),
+                    |relative| normalize(&relative.to_string_lossy()),
+                );
+            self.trace.dependencies.insert((name, Some(absolute)));
+            self.disk.entry(key.clone()).or_insert(bytes)
         };
         if !key.ends_with(".slang-module") {
             if let Some(error) = check_depth(path, bytes) {
@@ -45,6 +85,42 @@ impl Resolver {
             }
         }
         Some(bytes)
+    }
+
+    pub(crate) fn record_missing(&mut self, request: &Request, diagnostics: &Diagnostics) {
+        for d in &diagnostics.items {
+            let (Some(code @ (1 | 15300)), Some(file), Some(line)) = (d.code, &d.file, d.line)
+            else {
+                continue;
+            };
+            let Some((_, name)) = d.message.split_once('\'') else {
+                continue;
+            };
+            let Some(name) = name.strip_suffix('\'') else {
+                continue;
+            };
+            let kind = if code == 15300 {
+                "#include"
+            } else {
+                let key = normalize(file);
+                let source = if key == normalize(&request.source_name) {
+                    Some(request.source.as_bytes())
+                } else {
+                    self.files
+                        .get(&key)
+                        .or_else(|| self.disk.get(&key))
+                        .map(Vec::as_slice)
+                };
+                if source.is_some_and(|s| is_include(s, line, d.column)) {
+                    "__include"
+                } else {
+                    "import"
+                }
+            };
+            self.trace
+                .missing
+                .push((name.to_owned(), kind, file.clone(), line));
+        }
     }
 
     fn shadows(&self, key: &str) -> bool {
@@ -57,6 +133,23 @@ impl Resolver {
         }
         false
     }
+}
+
+// E00001 covers both import and __include. Its location points at the operand.
+fn is_include(source: &[u8], line: u32, column: Option<u32>) -> bool {
+    let mut offset = 0;
+    for part in source
+        .split_inclusive(|&c| c == b'\n')
+        .take(line.saturating_sub(1) as usize)
+    {
+        offset += part.len();
+    }
+    let end = (offset + column.unwrap_or(1).saturating_sub(1) as usize).min(source.len());
+    let prefix = String::from_utf8_lossy(&source[..end]);
+    let statement = prefix.rsplit([';', '{', '}']).next().unwrap_or_default();
+    statement
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|token| token == "__include")
 }
 
 // Slang recurses both while parsing nested expressions and while walking left-deep trees.

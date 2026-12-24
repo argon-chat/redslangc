@@ -13,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using Slang::ComPtr;
@@ -39,7 +40,10 @@ enum : uint32_t {
     RS_REFLECTION = 2,
     RS_MESSAGE = 3,
     RS_DECLARATIONS = 4,
-    RS_ENTRY_POINT = 5
+    RS_ENTRY_POINT = 5,
+    RS_MODULE = 6,
+    RS_IR_PATH = 7,
+    RS_IR = 8
 };
 enum : int32_t { RS_OK = 0, RS_COMPILE_FAILED = 1, RS_INVALID = 2, RS_SLANG_FAILED = 3 };
 
@@ -74,7 +78,9 @@ struct rs_request {
     uint8_t line_directives;
     uint8_t reflection;
     uint8_t warnings_as_errors;
+    uint8_t dynamic_dispatch;
     uint8_t declarations;
+    uint8_t capture_ir;
     const char* const* interfaces;
     size_t interface_count;
     rs_read_fn read;
@@ -399,6 +405,9 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
     std::vector<slang::CompilerOptionEntry> options;
     options.push_back(int_option(slang::CompilerOptionName::Optimization, req.optimization));
     options.push_back(int_option(slang::CompilerOptionName::DebugInformation, req.debug_info));
+    if (req.dynamic_dispatch) {
+        options.push_back(int_option(slang::CompilerOptionName::ReportDynamicDispatchSites, 1));
+    }
     if (req.warnings_as_errors) {
         slang::CompilerOptionEntry e;
         e.name = slang::CompilerOptionName::WarningsAsErrors;
@@ -440,6 +449,44 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         session, req.module_name, req.source_name, req.source, req.source_len, diag.writeRef());
     sink.blob(RS_DIAGNOSTICS, 0, diag);
     if (!module) return RS_COMPILE_FAILED;
+
+    const bool capture = req.capture_ir && (!diag || !diag->getBufferSize());
+    std::unordered_map<std::string, std::string> modules;
+    for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i) {
+        auto loaded = session->getLoadedModule(i);
+        // IModule::getName() is the import alias, even with an explicit module declaration.
+        auto decl = loaded->getModuleReflection();
+        const char* name = decl ? decl->getName() : nullptr;
+        if (!name || !*name) continue;
+        const char* path = loaded->getFilePath();
+        if (req.dynamic_dispatch) {
+            // __include adds a locationless container with the file's declarations below it.
+            auto record = [&](const char* file, size_t line, size_t column) {
+                sink.text(RS_MODULE, line, std::string(file) + '\0' + name + '\0' + std::to_string(column));
+            };
+            record(path, 0, 0);
+            std::vector<slang::DeclReflection*> work{decl};
+            while (!work.empty()) {
+                auto parent = work.back();
+                work.pop_back();
+                for (unsigned j = 0; j < parent->getChildrenCount(); ++j) {
+                    auto child = parent->getChild(j);
+                    slang::SourceLocation at;
+                    if (SLANG_SUCCEEDED(session->getDeclSourceLocation(child, &at)) &&
+                        at.filePath && at.line > 0 && at.column > 0) {
+                        record(at.filePath, at.line, at.column);
+                    }
+                    if (child->getChildrenCount()) work.push_back(child);
+                }
+            }
+        }
+        auto [first, inserted] = modules.emplace(name, path);
+        if (!inserted) {
+            sink.text(RS_DIAGNOSTICS, 0, std::string(path) + "(1,1): error: module '" + name +
+                "' is declared in both " + first->second + " and " + path + "\n");
+            return RS_COMPILE_FAILED;
+        }
+    }
 
     if (req.declarations) {
         diag.setNull();
@@ -532,6 +579,19 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
         } else {
             sink.blob(RS_CODE, i, code);
             sink.blob(RS_REFLECTION, i, json);
+        }
+    }
+    if (capture) {
+        for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i) {
+            auto imported = session->getLoadedModule(i);
+            if (imported == module) continue;
+            std::string path = imported->getFilePath();
+            if (path.size() < 6 || path.compare(path.size() - 6, 6, ".slang") != 0) continue;
+            ComPtr<ISlangBlob> ir;
+            if (SLANG_SUCCEEDED(imported->serialize(ir.writeRef())) && ir && ir->getBufferSize()) {
+                sink.text(RS_IR_PATH, i, path);
+                sink.blob(RS_IR, i, ir);
+            }
         }
     }
     return RS_OK;

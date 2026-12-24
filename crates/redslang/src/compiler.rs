@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::Mutex;
 
-use crate::diagnostics::Diagnostics;
+use crate::diagnostics::{Diagnostics, DispatchModules};
 use crate::dxc::{Dxc, Fxc};
 use crate::error::Error;
-use crate::fs::Resolver;
+use crate::fs::{ModuleCache, Resolver, Trace};
 use crate::gl::{add_reflection, cross_compile};
 use crate::reflection::repair_json;
 use crate::request::{DebugInfo, MatrixLayout, Optimization, Request, Target, TargetSpec};
@@ -77,6 +78,8 @@ impl Output {
 /// session, so requests never see each other's modules.
 pub struct Compiler {
     global: *mut c_void,
+    trace: Trace,
+    cache: ModuleCache,
 }
 
 impl std::fmt::Debug for Compiler {
@@ -100,6 +103,13 @@ impl Drop for Compiler {
 
 static CREATE: Mutex<()> = Mutex::new(());
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheMode {
+    Off,
+    Lookup,
+    Capture,
+}
+
 impl Compiler {
     /// Creates a global session. This sets up Slang's core module and takes around 0.1 s, so
     /// keep the compiler around.
@@ -119,11 +129,69 @@ impl Compiler {
                 message: String::new(),
             });
         }
-        Ok(Compiler { global })
+        Ok(Compiler {
+            global,
+            trace: Trace::default(),
+            cache: ModuleCache::default(),
+        })
+    }
+
+    /// Files read by the last compile as (requested path, absolute disk path or None for memory).
+    pub fn dependencies(&self) -> impl Iterator<Item = (&str, Option<&std::path::Path>)> {
+        self.trace
+            .dependencies
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_deref()))
+    }
+
+    /// Unsuccessful source lookups on disk during the last compile.
+    pub fn probed(&self) -> impl Iterator<Item = &std::path::Path> {
+        self.trace.probed.iter().map(|p| p.as_path())
+    }
+
+    /// Unresolved files in the last compile as (name, directive, referring file, line).
+    pub fn missing(&self) -> impl Iterator<Item = (&str, &str, &str, u32)> {
+        self.trace
+            .missing
+            .iter()
+            .map(|(name, kind, file, line)| (name.as_str(), *kind, file.as_str(), *line))
     }
 
     /// Compiles `request` for each of its targets.
     pub fn compile(&mut self, request: &Request) -> Result<Output, Error> {
+        self.run(request, CacheMode::Off)
+    }
+
+    /// Compiles with a bounded in-memory import cache for requests without source locations.
+    pub fn compile_cached(&mut self, request: &Request) -> Result<Output, Error> {
+        self.run(
+            request,
+            if ModuleCache::eligible(request) {
+                CacheMode::Lookup
+            } else {
+                CacheMode::Off
+            },
+        )
+    }
+
+    fn run(&mut self, request: &Request, cache: CacheMode) -> Result<Output, Error> {
+        self.trace = Trace::default();
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, || self.compile_inner(request, cache))
+                .map_err(|e| Error::Slang {
+                    call: "starting compiler thread",
+                    code: -1,
+                    message: e.to_string(),
+                })?;
+            worker
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })
+    }
+
+    fn compile_inner(&mut self, request: &Request, cache: CacheMode) -> Result<Output, Error> {
         if request.targets.is_empty() {
             return Err(Error::InvalidInput("no targets requested".into()));
         }
@@ -149,6 +217,20 @@ impl Compiler {
             if let Some(Err(message)) = spec.glsl_level() {
                 return Err(Error::InvalidInput(message));
             }
+        }
+        let error = if request.source.trim().is_empty() {
+            Some(format!(
+                "{}(1,1): error: source is empty\n",
+                request.source_name
+            ))
+        } else {
+            crate::fs::check_depth(&request.source_name, request.source.as_bytes())
+        };
+        if let Some(raw) = error {
+            return Err(Error::Compile {
+                diagnostics: Diagnostics::parse(raw),
+                declarations: None,
+            });
         }
         let strings = Strings::new(request)?;
         let targets: Vec<sys::RsTarget> = request
@@ -183,7 +265,15 @@ impl Compiler {
         let interfaces: Vec<*const c_char> =
             strings.interfaces.iter().map(|s| s.as_ptr()).collect();
 
-        let mut resolver = Resolver::new(&request.files);
+        let mut resolver = Resolver::for_request(request);
+        let key = if cache == CacheMode::Off {
+            None
+        } else {
+            self.cache.key(request)
+        };
+        if let Some(key) = key.filter(|_| cache == CacheMode::Lookup) {
+            self.cache.lookup(key, &mut resolver);
+        }
         let raw = sys::RsRequest {
             source_name: strings.source_name.as_ptr(),
             module_name: strings.module_name.as_ptr(),
@@ -207,7 +297,9 @@ impl Compiler {
             line_directives: request.line_directives.into(),
             reflection: request.reflection.into(),
             warnings_as_errors: request.warnings_as_errors.into(),
+            dynamic_dispatch: request.dynamic_dispatch.is_some().into(),
             declarations: request.declarations.into(),
+            capture_ir: key.is_some().into(),
             interfaces: interfaces.as_ptr(),
             interface_count: interfaces.len(),
             read: read_callback,
@@ -219,6 +311,9 @@ impl Compiler {
             code: vec![None; targets.len()],
             reflection: vec![None; targets.len()],
             messages: Vec::new(),
+            modules: DispatchModules::default(),
+            ir: HashMap::new(),
+            ir_path: None,
             declarations: None,
             entry: None,
         };
@@ -234,6 +329,48 @@ impl Compiler {
         };
 
         collected.diagnostics = Diagnostics::without_spirv_opt(collected.diagnostics);
+        // E40100 is a locationless entry-point rename emitted at code generation.
+        let reusable = collected
+            .diagnostics
+            .lines()
+            .all(|line| line.starts_with("warning[E40100]:"));
+        let mut matched = None;
+        let mut captured = None;
+        if resolver.used_ir() {
+            if result == sys::RS_COMPILE_FAILED || (result == sys::RS_OK && !reusable) {
+                return self.compile_inner(request, CacheMode::Off);
+            }
+            if result == sys::RS_OK {
+                matched = resolver.matched_graph();
+                if matched.is_none() {
+                    // A partial hit requires a new source trace.
+                    return self.compile_inner(request, CacheMode::Capture);
+                }
+            }
+        } else if let Some(key) = key.filter(|_| result == sys::RS_OK && reusable) {
+            captured = self.cache.capture(key, &resolver, collected.ir);
+        }
+        self.trace = std::mem::take(&mut resolver.trace);
+        if let Some(raw) = resolver.error {
+            return Err(Error::Compile {
+                diagnostics: Diagnostics::parse(raw),
+                declarations: None,
+            });
+        }
+        if let Some((errors, prefixes)) = &request.dynamic_dispatch {
+            let failed = Diagnostics::dispatch_sites(
+                &mut collected.diagnostics,
+                *errors || request.warnings_as_errors,
+                prefixes,
+                &collected.modules,
+            );
+            if failed && result == sys::RS_OK {
+                return Err(Error::Compile {
+                    diagnostics: Diagnostics::parse(collected.diagnostics),
+                    declarations: collected.declarations,
+                });
+            }
+        }
         match result {
             sys::RS_OK => {}
             sys::RS_COMPILE_FAILED => {
@@ -252,8 +389,11 @@ impl Compiler {
                         ));
                     }
                 }
+                let diagnostics = Diagnostics::parse(raw);
+                resolver.record_missing(request, &diagnostics);
+                self.trace.missing = resolver.trace.missing;
                 return Err(Error::Compile {
-                    diagnostics: Diagnostics::parse(raw),
+                    diagnostics,
                     declarations: collected.declarations,
                 });
             }
@@ -281,6 +421,11 @@ impl Compiler {
             }
         }
 
+        if let Some(index) = matched {
+            self.cache.promote(index);
+        } else if let Some(graph) = captured {
+            self.cache.insert(graph);
+        }
         let mut outputs = Vec::with_capacity(request.targets.len());
         for ((spec, code), reflection) in request
             .targets
@@ -391,6 +536,9 @@ struct Collected {
     code: Vec<Option<Vec<u8>>>,
     reflection: Vec<Option<Vec<u8>>>,
     messages: Vec<(usize, String)>,
+    modules: DispatchModules,
+    ir: HashMap<String, Vec<u8>>,
+    ir_path: Option<String>,
     declarations: Option<String>,
     entry: Option<(usize, String)>,
 }
@@ -455,6 +603,18 @@ unsafe extern "C" fn sink_callback(
         sys::RS_DECLARATIONS => {
             collected.declarations = Some(String::from_utf8_lossy(bytes).into_owned());
         }
+        sys::RS_IR_PATH => {
+            collected.ir_path = Some(format!(
+                "{}-module",
+                crate::fs::normalize(&String::from_utf8_lossy(bytes))
+            ));
+        }
+        sys::RS_IR => {
+            if let Some(path) = collected.ir_path.take() {
+                collected.ir.insert(path, bytes.to_vec());
+            }
+        }
+        sys::RS_MODULE => collected.modules.record(index, bytes),
         sys::RS_ENTRY_POINT => {
             collected.entry = Some((index, String::from_utf8_lossy(bytes).into_owned()));
         }
@@ -541,5 +701,291 @@ impl Strings {
                 .map(|i| c("interface", i))
                 .collect::<Result<_, _>>()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compare(compiler: &mut Compiler, request: &Request, hit: bool) -> Output {
+        let before = compiler.cache.hits;
+        let actual = compiler.compile_cached(request).unwrap();
+        let trace = compiler.trace.clone();
+        let cold = compiler.compile(request).unwrap();
+        assert_eq!(cold.diagnostics, actual.diagnostics);
+        assert_eq!(trace, compiler.trace);
+        assert_eq!(cold.targets.len(), actual.targets.len());
+        for (lhs, rhs) in cold.targets.iter().zip(&actual.targets) {
+            assert_eq!(lhs.code, rhs.code, "{}", lhs.spec.target);
+            assert_eq!(lhs.reflection, rhs.reflection);
+        }
+        assert_eq!(
+            compiler.cache.hits - before,
+            usize::from(hit),
+            "{}",
+            request.source
+        );
+        actual
+    }
+
+    fn shader(imports: &str, expression: &str) -> Request {
+        Request::new(
+            "edited.slang",
+            format!(
+                "{imports}\n[shader(\"fragment\")] float4 main(float4 p:SV_Position):SV_Target {{ return {expression}; }}"
+            ),
+        )
+    }
+
+    #[test]
+    fn import_order_selects_the_same_leaf_as_a_fresh_compile() {
+        let dir = std::env::temp_dir().join(format!("redslang-order-{}", std::process::id()));
+        let app = dir.join("app");
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        let local = "public float leaf(){return 100;}";
+        let sibling = "public float leaf(){return 1;}";
+        let mid = "import leaf; public float mid(){return leaf();}";
+        std::fs::write(app.join("leaf.slang"), local).unwrap();
+        std::fs::write(lib.join("leaf.slang"), sibling).unwrap();
+        std::fs::write(lib.join("mid.slang"), mid).unwrap();
+        std::fs::write(app.join("pre.slang"), "import leaf;").unwrap();
+        for disk in [false, true] {
+            for reverse in [false, true] {
+                let mut compiler = Compiler::new().unwrap();
+                let mut cases = [
+                    ("import leaf; import mid;", "100.0f"),
+                    ("import mid;", "1.0f"),
+                    ("import mid; import leaf;", "1.0f"),
+                    ("import pre; import mid;", "100.0f"),
+                    ("import mid; import pre;", "1.0f"),
+                ];
+                if reverse {
+                    cases.swap(0, 1);
+                }
+                for round in 0..2 {
+                    for (imports, value) in cases {
+                        let mut request = shader(imports, "mid()").target(Target::Wgsl);
+                        request.source.push_str(&format!("\n// edit {round}"));
+                        if disk {
+                            request.source_name =
+                                app.join("main.slang").to_string_lossy().into_owned();
+                            request = request.search_path(&app).search_path(&lib);
+                        } else {
+                            request = request
+                                .search_path("lib")
+                                .file("leaf.slang", local)
+                                .file("lib/leaf.slang", sibling)
+                                .file("pre.slang", "import leaf;")
+                                .file("lib/mid.slang", mid);
+                        }
+                        let result = compare(&mut compiler, &request, round != 0);
+                        let code = result.targets[0].text().unwrap();
+                        assert!(code.contains(value), "{imports} {code}");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn imported_modules_can_change_which_leaf_loads_first() {
+        let mut compiler = Compiler::new().unwrap();
+        for imports in [
+            "import leaf; import mid;",
+            "import mid;",
+            "import mid; import leaf;",
+            "import leaf; import mid;",
+        ] {
+            let request = shader("import top;", "f()")
+                .file(
+                    "top.slang",
+                    format!("{imports} public float f(){{return mid();}}"),
+                )
+                .file("leaf.slang", "public float leaf(){return 100;}")
+                .file("lib/leaf.slang", "public float leaf(){return 1;}")
+                .file(
+                    "lib/mid.slang",
+                    "import leaf; public float mid(){return leaf();}",
+                )
+                .search_path("lib")
+                .target(Target::Wgsl);
+            compare(&mut compiler, &request, false);
+            compare(&mut compiler, &request, true);
+        }
+    }
+
+    #[test]
+    fn alternating_import_graphs_hit_after_edits() {
+        let mut compiler = Compiler::new().unwrap();
+        for i in 0..6 {
+            let (imports, expr) = if i % 2 == 0 {
+                ("import a;", "f(p)")
+            } else {
+                ("import b; import c;", "g(p)*K")
+            };
+            let request = shader(imports, &format!("({expr}) + {i}"))
+                .module("a", "module a; public float4 f(float4 p){return p*0.25;}")
+                .module(
+                    "b",
+                    "module b; import a; public float4 g(float4 p){return f(p)*0.75;}",
+                )
+                .module("c", "module c; public static const float K=0.25;")
+                .module("unused", format!("module unused; // {i}"))
+                .target(Target::Wgsl);
+            compare(&mut compiler, &request, i >= 2);
+        }
+    }
+
+    #[test]
+    fn adding_and_removing_a_main_include_updates_probes() {
+        let dir = std::env::temp_dir().join(format!("redslang-probes-{}", std::process::id()));
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(dir.join("config.h"), "#define VALUE 0.25\n").unwrap();
+        std::fs::write(
+            dir.join("a.slang"),
+            "#include \"config.h\"\npublic float f(){return VALUE;}",
+        )
+        .unwrap();
+        let mut compiler = Compiler::new().unwrap();
+        for (include, hit) in [(false, false), (true, false), (false, true)] {
+            let imports = if include {
+                "import a;\n#include \"config.h\""
+            } else {
+                "import a;"
+            };
+            let mut request = shader(imports, "f()")
+                .search_path(&app)
+                .search_path(&dir)
+                .target(Target::Wgsl);
+            request.source_name = app.join("main.slang").to_string_lossy().into_owned();
+            compare(&mut compiler, &request, hit);
+            assert_eq!(
+                compiler.trace.probed.contains(&app.join("config.h")),
+                include
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disk_graphs_follow_source_edits_and_revalidate_searches() {
+        let dir = std::env::temp_dir().join(format!("redslang-graph-{}", std::process::id()));
+        let early = dir.join("first");
+        std::fs::create_dir_all(&early).unwrap();
+        let top = dir.join("top.slang");
+        let leaf = dir.join("leaf.slang");
+        let header = dir.join("value.h");
+        std::fs::write(
+            &top,
+            "module top; import leaf; public float f(){return g();}",
+        )
+        .unwrap();
+        std::fs::write(
+            &leaf,
+            "module leaf;\n#include \"value.h\"\npublic float g(){return K;}",
+        )
+        .unwrap();
+        std::fs::write(&header, "#define K 0.1").unwrap();
+        let mut compiler = Compiler::new().unwrap();
+        let mut check = |i, hit| {
+            let request = shader("import top;", &format!("f() + {i}"))
+                .search_path(&early)
+                .search_path(&dir)
+                .target(Target::Wgsl);
+            compare(&mut compiler, &request, hit);
+        };
+        check(0, false);
+        check(1, true);
+        std::fs::write(&header, "#define K 0.2").unwrap();
+        check(2, false);
+        check(3, true);
+        std::fs::write(&leaf, "module leaf; public float g(){return 0.3;}").unwrap();
+        check(4, false);
+        check(5, true);
+        std::fs::write(
+            &top,
+            "module top; import leaf; public float f(){return g()*2;}",
+        )
+        .unwrap();
+        check(6, false);
+        check(7, true);
+        std::fs::write(
+            early.join("top.slang"),
+            "module top; public float f(){return 0.4;}",
+        )
+        .unwrap();
+        check(8, false);
+        check(9, true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn text_targets_without_line_directives_hit_and_match_source() {
+        let mut compiler = Compiler::new().unwrap();
+        let mut request = shader("import utilities;", "twice(p)")
+            .module(
+                "utilities",
+                "module utilities; public float4 twice(float4 v){return v*2;}",
+            )
+            .target(Target::Hlsl.with_profile("sm_5_0"))
+            .target(Target::Wgsl)
+            .target(Target::Metal)
+            .line_directives(false);
+        compare(&mut compiler, &request, false);
+        request.source = request.source.replace("twice(p)", "twice(p.zyxw)");
+        compare(&mut compiler, &request, true);
+        compare(&mut compiler, &request.clone().line_directives(true), false);
+        request = request.target(Target::Glsl);
+        compare(&mut compiler, &request, false);
+        compare(&mut compiler, &request, true);
+    }
+
+    #[test]
+    fn direct_targets_without_line_directives_hit_and_match_source() {
+        let mut compiler = Compiler::new().unwrap();
+        for (target, available) in [
+            (Target::Dxil, Dxc::load().is_ok()),
+            (Target::Dxbc, Fxc::load().is_ok()),
+        ] {
+            if !available {
+                continue;
+            }
+            let mut request = shader("import utilities;", "twice(p)")
+                .module(
+                    "utilities",
+                    "module utilities; public float4 twice(float4 v){return v*2;}",
+                )
+                .target(target)
+                .line_directives(false);
+            compare(&mut compiler, &request, false);
+            request.source = request.source.replace("twice(p)", "twice(p.zyxw)");
+            compare(&mut compiler, &request, true);
+        }
+    }
+
+    #[test]
+    fn serve_keeps_checked_modules_and_reuses_them_across_main_sources() {
+        let request = Request::new("glow.slang", include_str!("../tests/fixtures/glow.slang"))
+            .module("sk", include_str!("../tests/fixtures/sk.slang"))
+            .target(Target::Wgsl);
+        let mut compiler = Compiler::new().unwrap();
+        let cold = compiler.compile(&request).unwrap();
+        assert_eq!(compiler.cache.hits, 0);
+        let first = compiler.compile_cached(&request).unwrap();
+        assert_eq!(cold.targets[0].code, first.targets[0].code);
+        let mut edited = request.clone();
+        edited.source = edited.source.replace("0.001", "0.025");
+        let warm = compiler.compile_cached(&edited).unwrap();
+        assert_eq!(compiler.cache.hits, 1);
+        let uncached = compiler.compile(&edited).unwrap();
+        assert_ne!(cold.targets[0].code, warm.targets[0].code);
+        assert_eq!(warm.targets[0].code, uncached.targets[0].code);
+        assert_eq!(warm.targets[0].reflection, uncached.targets[0].reflection);
+        assert_eq!(warm.diagnostics, uncached.diagnostics);
     }
 }

@@ -808,3 +808,481 @@ fn json_mode_on_a_file_uses_its_path_and_stem() {
     let hlsl = v["hlsl"].as_str().unwrap();
     assert!(hlsl.contains("my-effect.slang\""), "{hlsl}");
 }
+
+#[test]
+fn duplicate_declared_modules_fail_before_linking() {
+    let dir = TempDir::new("duplicate");
+    let a = "module one; public struct S { int x; };";
+    let b = "module one; public struct S { float y; };";
+    std::fs::write(dir.0.join("a.slang"), a).unwrap();
+    std::fs::write(dir.0.join("b.slang"), b).unwrap();
+    for request in [
+        serde_json::json!({"source":"import a; import b;", "import":{"a":a,"b":b}}),
+        serde_json::json!({"source":"import a; import b;", "include":[dir.0]}),
+    ] {
+        let out = run_with_stdin(&["--request", "-"], &request.to_string());
+        assert_eq!(out.status.code(), Some(1));
+        let v = json(&out);
+        let message = v["messages"][0]["message"].as_str().unwrap();
+        assert!(
+            ["one", "a.slang", "b.slang"]
+                .iter()
+                .all(|s| message.contains(s)),
+            "{v}"
+        );
+    }
+    let request = serde_json::json!({"source":"import a.common; import b.common;",
+        "import":{"a.common":"public float x;", "b.common":"public float y;"}});
+    let out = run_with_stdin(&["--request", "-"], &request.to_string());
+    assert!(out.status.success(), "{}", json(&out));
+}
+
+fn server() -> std::process::Child {
+    redslangc()
+        .arg("--serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn send(child: &mut std::process::Child, bytes: &[u8]) -> Value {
+    use std::io::Read;
+    let input = child.stdin.as_mut().unwrap();
+    input
+        .write_all(&(bytes.len() as u32).to_le_bytes())
+        .unwrap();
+    input.write_all(bytes).unwrap();
+    let output = child.stdout.as_mut().unwrap();
+    let mut length = [0; 4];
+    output.read_exact(&mut length).unwrap();
+    let mut buf = vec![0; u32::from_le_bytes(length) as usize];
+    output.read_exact(&mut buf).unwrap();
+    serde_json::from_slice(&buf).unwrap()
+}
+
+fn request(child: &mut std::process::Child, value: &Value) -> Value {
+    send(child, &serde_json::to_vec(value).unwrap())
+}
+
+#[test]
+fn serve_isolates_requests_and_recovers_from_bad_frames() {
+    let mut child = server();
+    let source = format!("// 🍀 {{}}\n{SHADER}");
+    let good =
+        serde_json::json!({"source":source,"dxc":"elsewhere","file":{"unused":"\u{4}\0\0\0"}});
+    let first = request(&mut child, &good);
+    assert_eq!(first["ok"], true, "{first}");
+    for bad in [&[4, 0, 0, 0, b'{', b'}'][..], b"", b"{}", b"\xff"] {
+        assert_eq!(send(&mut child, bad)["error"]["code"], 2);
+    }
+    let invalid = serde_json::json!({"source":SHADER,"target":["hlsl:nonexistent"]});
+    assert_eq!(request(&mut child, &invalid)["error"]["code"], 3);
+    let broken = request(&mut child, &serde_json::json!({"source":"bad !!!"}));
+    assert_eq!(broken["ok"], false);
+    assert!(broken["messages"].is_array());
+    assert_eq!(request(&mut child, &good), first);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn serve_rejects_truncated_headers_and_bodies() {
+    for truncated in [&[5, 0][..], &[5, 0, 0, 0, b'{']] {
+        let mut child = server();
+        child.stdin.take().unwrap().write_all(truncated).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn empty_and_deep_sources_have_locations_and_leave_server_usable() {
+    let mut child = server();
+    let nested = |n| {
+        format!(
+            "float f() {{\nreturn {}1{}; }}",
+            "(".repeat(n),
+            ")".repeat(n)
+        )
+    };
+    let chain = |n| format!("float f() {{\nreturn {}1; }}", "1+".repeat(n));
+    for source in [String::new(), nested(10000), chain(10000)] {
+        let v = request(&mut child, &serde_json::json!({"source":source}));
+        assert_eq!(v["ok"], false);
+        let d = &v["messages"][0];
+        assert_eq!(d["file"], "shader.slang");
+        assert!(d["line"].is_number() && d["column"].is_number());
+    }
+    let bad = request(
+        &mut child,
+        &serde_json::json!({"source":"import x;", "import":{"x":nested(10000)}}),
+    );
+    assert_eq!(bad["messages"][0]["file"], "x.slang");
+    for source in [
+        nested(1000),
+        chain(1000),
+        format!("/* {} */\n{SHADER}", "(".repeat(10000)),
+    ] {
+        let v = request(&mut child, &serde_json::json!({"source":source}));
+        assert_eq!(v["ok"], true, "{v}");
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn files_and_probes_cover_imports_and_both_include_kinds() {
+    use serde_json::json;
+    let dir = TempDir::new("dependencies");
+    let file = dir.0.join("disk.slang");
+    std::fs::write(&file, "module disk; public float gain(){return 1;}").unwrap();
+    let mut child = server();
+    let input = json!({
+        "source":"module root; __include \"part.slang\";\n#include \"config.h\"\nimport disk; import m;",
+        "include":[dir.0.join("first"),dir.0],
+        "file":{"part.slang":"implementing root;", "config.h":"#define K 2", "unused.h":"bad"},
+        "import":{"m":"module m;"}
+    });
+    let v = request(&mut child, &input);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        v["dependencies"],
+        json!([
+            {"name":"config.h","path":null},{"name":"disk.slang","path":file},
+            {"name":"m.slang","path":null},{"name":"part.slang","path":null}
+        ])
+    );
+    assert_eq!(v["missing"], json!([]));
+    let probes = v["probed"].as_array().unwrap();
+    assert!(probes.contains(&json!(dir.0.join("first").join("disk.slang"))));
+    assert!(probes.iter().all(|p| {
+        let path = p.as_str().unwrap();
+        Path::new(path).is_absolute() && !path.ends_with(".slang-module")
+    }));
+    for (directive, kind, name) in [
+        ("import foo.bar;", "import", "foo/bar.slang"),
+        ("__include \"missing.slang\";", "__include", "missing.slang"),
+        ("#include \"missing.h\"", "#include", "missing.h"),
+    ] {
+        let v = request(
+            &mut child,
+            &json!({"source":"import m;","import":{"m":format!("module m;\n{directive}")}}),
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["dependencies"], json!([{"name":"m.slang","path":null}]));
+        assert_eq!(
+            v["missing"],
+            json!([{"name":name,"kind":kind,"file":"m.slang","line":2}]),
+            "{v}"
+        );
+        assert!(!v["probed"].as_array().unwrap().is_empty());
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_probe_retries_after_failure_and_remembers_success() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("metal");
+    let fake = dir.0.join("xcrun");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo x >> "$LOG"
+[ -f "$READY" ] || exit 1
+while [ "$1" != "-o" ]; do shift; done
+echo library > "$2"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = dir.0.join("calls");
+    let ready = dir.0.join("ready");
+    let mut child = redslangc()
+        .arg("--serve")
+        .env("PATH", &dir.0)
+        .env("LOG", &log)
+        .env("READY", &ready)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"codegen":{
+        "backends":["metallib"],
+        "wgsl":"@compute @workgroup_size(1) fn a() {} @compute @workgroup_size(1) fn b() {}"
+    }});
+    let bad = request(&mut child, &input);
+    let missing = &bad["codegen"]["unavailable"]["metallib"];
+    assert!(
+        missing.as_str().unwrap().contains("MetalToolchain"),
+        "{bad}"
+    );
+    for entry in bad["codegen"]["entry-points"].as_array().unwrap() {
+        assert!(entry["no-blob"].as_array().unwrap().is_empty());
+    }
+    let count = || std::fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(count(), 1);
+    std::fs::write(&ready, "").unwrap();
+    let good = request(&mut child, &input);
+    assert!(
+        good["codegen"]["unavailable"]["metallib"].is_null(),
+        "{good}"
+    );
+    assert_eq!(count(), 4);
+    std::fs::remove_file(ready).unwrap();
+    let individual = request(&mut child, &input);
+    assert!(individual["codegen"]["unavailable"]["metallib"].is_null());
+    for entry in individual["codegen"]["entry-points"].as_array().unwrap() {
+        assert_eq!(entry["no-blob"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(count(), 6);
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn wgsl_interlocked_points_to_the_atomic_operation() {
+    for (op, method) in [("InterlockedAdd", ".add()"), ("InterlockedMax", ".max()")] {
+        let source = format!(
+            "RWStructuredBuffer<uint> b;\n[shader(\"compute\")][numthreads(1,1,1)] void main(){{\n  {op}(b[0],1);\n}}"
+        );
+        let v = json(&run_with_stdin(&["-t", "wgsl"], &source));
+        let m = &v["messages"][0];
+        assert_eq!(m["code"], 36107, "{v}");
+        assert_eq!(m["file"], "shader.slang");
+        assert_eq!(m["line"], 3);
+        assert_eq!(m["column"], 3);
+        let message = m["message"].as_str().unwrap();
+        for part in [
+            op,
+            method,
+            "RWStructuredBuffer<Atomic<uint>>",
+            "groupshared Atomic<uint>",
+        ] {
+            assert!(message.contains(part), "{m}");
+        }
+        assert_ne!(v["messages"][1]["severity"], "note");
+    }
+}
+
+#[test]
+fn dynamic_dispatch_uses_declared_module_prefix_and_reports_the_call() {
+    let source = r#"import foo;
+[shader("fragment")] float4 main(float4 pos:SV_Position):SV_Target {return run(pos.x > 0);}"#;
+    let module = r#"module "app.impl";
+interface IModel { float eval(); }
+struct A : IModel { float eval() { return 1; } }
+struct B : IModel { float eval() { return 2; } }
+IModel pick(bool b) { if (b) return A(); return B(); }
+public float run(bool b) { return pick(b).eval(); }"#;
+    let mut child = server();
+    let mut input = serde_json::json!({"source":source,"import":{"foo":module}});
+    let off = request(&mut child, &input);
+    assert_eq!(off["ok"], true);
+    assert_eq!(off["messages"], serde_json::json!([]));
+    input["dynamic-dispatch"] = "warn".into();
+    let warn = request(&mut child, &input);
+    assert_eq!(warn["ok"], true);
+    assert_eq!(warn["wgsl"], off["wgsl"]);
+    let site = &warn["messages"][0];
+    assert_eq!(site["severity"], "warning", "{warn}");
+    assert_eq!(site["file"], "foo.slang");
+    assert_eq!(site["line"], 6);
+    assert!(site["column"].as_u64().unwrap() > 0);
+    input["dynamic-dispatch"] = "error".into();
+    input["dynamic-dispatch-prefix"] = serde_json::json!(["else.", "app."]);
+    let error = request(&mut child, &input);
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["messages"][0]["severity"], "error");
+    input["dynamic-dispatch-prefix"] = serde_json::json!(["else."]);
+    assert_eq!(request(&mut child, &input), off);
+    assert!(child.wait_with_output().unwrap().status.success());
+    let direct = r#"interface IModel { float eval(); }
+struct A : IModel { float eval() { return 1; } }
+struct B : IModel { float eval() { return 2; } }
+IModel pick(bool b) { if (b) return A(); return B(); }
+[shader("fragment")] float4 main(float4 pos:SV_Position):SV_Target {return pick(pos.x > 0).eval();}"#;
+    let out = run_with_stdin(
+        &[
+            "--dynamic-dispatch",
+            "error",
+            "--dynamic-dispatch-prefix",
+            "shader",
+        ],
+        direct,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json(&out)["messages"][0]["code"], 50102);
+    let generic = direct
+        .replace("eval()", "eval<T>(T x)")
+        .replace(".eval<T>(T x)", ".eval<float>(1.0)");
+    let included = serde_json::json!({
+        "source":"module root; __include \"part.slang\";",
+        "file":{"part.slang":format!("implementing root;\n{generic}")},
+        "dynamic-dispatch":"error", "dynamic-dispatch-prefix":["root"]
+    });
+    let out = run_with_stdin(&["--request", "-"], &included.to_string());
+    let v = json(&out);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["messages"][0]["code"], 50103);
+    assert_eq!(v["messages"][0]["file"], "part.slang");
+}
+
+fn cold_and_warm(child: &mut std::process::Child, input: &Value) -> Value {
+    let cold = json(&run_with_stdin(&["--request", "-"], &input.to_string()));
+    assert_eq!(request(child, input), cold);
+    assert_eq!(request(child, input), cold);
+    cold
+}
+
+#[test]
+fn cached_imports_track_transitive_files_options_and_diagnostics() {
+    use serde_json::json;
+    let mut child = server();
+    let mut input = json!({
+        "source":"import top;\n[shader(\"fragment\")] float4 main(float4 p:SV_Position):SV_Target {return gain(p);}",
+        "import":{
+            "top":"module top; import mid; public float4 gain(float4 p) {return scale(p);}",
+            "mid":"module mid; import leaf; public float4 scale(float4 p){return p * factor();}",
+            "leaf":"module leaf;\n#include \"factor.h\"\npublic float factor(){return BASE * K;}"
+        },
+        "file":{"factor.h":"#define BASE 0.25"},
+        "define":["K=1"]
+    });
+    let first = cold_and_warm(&mut child, &input);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["dependencies"].as_array().unwrap().len(), 4);
+    input["source-name"] = "effects/tint.slang".into();
+    input["source"] = input["source"]
+        .as_str()
+        .unwrap()
+        .replace("gain(p)", "gain(p).wzyx")
+        .into();
+    let changed = cold_and_warm(&mut child, &input);
+    assert_ne!(first["wgsl"], changed["wgsl"]);
+    input["file"]["factor.h"] = "#define BASE 0.125".into();
+    let included = cold_and_warm(&mut child, &input);
+    assert_ne!(changed["wgsl"], included["wgsl"]);
+    input["define"] = json!(["K=3"]);
+    let defined = cold_and_warm(&mut child, &input);
+    assert_ne!(included["wgsl"], defined["wgsl"]);
+    input["import"]["leaf"] = "module leaf; public float factor(){return 0.625;}".into();
+    let leaf = cold_and_warm(&mut child, &input);
+    assert_ne!(defined["wgsl"], leaf["wgsl"]);
+    assert_eq!(leaf["dependencies"].as_array().unwrap().len(), 3);
+    input["declarations"] = true.into();
+    let declarations = cold_and_warm(&mut child, &input);
+    assert!(declarations["declarations"]["modules"][0]["declarations"][0]["line"].is_number());
+    input["declarations"] = false.into();
+    input["source"] = "module leaf; import top;".into();
+    let duplicate = cold_and_warm(&mut child, &input);
+    assert_eq!(duplicate["ok"], false);
+    assert!(
+        duplicate["messages"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("leaf.slang")
+    );
+    input["source"] = "import top;".into();
+    input["import"]["leaf"] = "module leaf; public float factor(){ int t = 1.5; return t; }".into();
+    let warning = cold_and_warm(&mut child, &input);
+    assert_eq!(warning["messages"][0]["severity"], "warning", "{warning}");
+    input["import"]["leaf"] = "module leaf;\n#include \"absent.h\"".into();
+    let missing = cold_and_warm(&mut child, &input);
+    assert_eq!(missing["missing"][0]["name"], "absent.h");
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn cached_disk_imports_recheck_sources_and_higher_priority_probes() {
+    let dir = TempDir::new("cached");
+    let early = dir.0.join("first");
+    std::fs::create_dir(&early).unwrap();
+    let mut child = server();
+    let input = serde_json::json!({"source":"import lib;\n[shader(\"fragment\")] float4 main():SV_Target {return value();}",
+        "include":[early,dir.0]});
+    std::fs::write(
+        dir.0.join("lib.slang"),
+        "module lib;\n#include \"constants.h\"\npublic float value(){return VALUE;}",
+    )
+    .unwrap();
+    std::fs::write(dir.0.join("constants.h"), "#define VALUE 0.5").unwrap();
+    let cold = cold_and_warm(&mut child, &input);
+    assert_eq!(cold["ok"], true, "{cold}");
+    std::fs::write(dir.0.join("constants.h"), "#define VALUE 0.7").unwrap();
+    let edit = cold_and_warm(&mut child, &input);
+    assert_ne!(cold["wgsl"], edit["wgsl"]);
+    std::fs::write(
+        early.join("lib.slang"),
+        "module lib; public float value(){return 0.3;}",
+    )
+    .unwrap();
+    let shadow = cold_and_warm(&mut child, &input);
+    assert_ne!(edit["wgsl"], shadow["wgsl"]);
+    assert_eq!(shadow["dependencies"].as_array().unwrap().len(), 1);
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn depth_limit_counts_one_logical_directive_at_a_time() {
+    let mut child = server();
+    let definitions: String = (0..1200)
+        .map(|i| format!("#define K{i} (1.0) // constant\n"))
+        .collect();
+    let valid = serde_json::json!({"source":format!("{definitions}\n{SHADER}")});
+    let v = request(&mut child, &valid);
+    assert_eq!(v["ok"], true, "{v}");
+    for continuation in ["\\\n", "\\\r\n"] {
+        let terms = "1+".repeat(1100);
+        let source = format!("#define SUM {terms}{continuation}{terms}1\n{SHADER}");
+        let v = request(&mut child, &serde_json::json!({"source":source}));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["messages"][0]["line"], 2);
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn missing_directives_ignore_comments_and_strings() {
+    let mut child = server();
+    for (source, kind) in [
+        ("// __include is handled here\nimport absent;", "import"),
+        ("import /* __include */ \"absent\";", "import"),
+        ("#define LABEL \"__include\"\nimport absent;", "import"),
+        ("__include /* import */\n \"absent.slang\";", "__include"),
+    ] {
+        let v = request(&mut child, &serde_json::json!({"source":source}));
+        assert_eq!(v["missing"][0]["kind"], kind, "{v}");
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn dispatch_in_a_shared_header_follows_the_active_declaration() {
+    let mut child = server();
+    let mut input = serde_json::json!({
+        "source":"import first; import second;\n[shader(\"fragment\")] float4 main(float4 pos:SV_Position):SV_Target {return run(pos.x > 0) + fixedValue();}",
+        "import":{"first":"module \"app.a\";\n#define STATIC 1\n#include \"shared.h\"","second":"module \"other.b\";\n#include \"shared.h\""},
+        "file":{"shared.h":r#"#ifdef STATIC
+public float fixedValue(){return 1;}
+#else
+interface IModel { float eval(); }
+struct A : IModel { float eval() { return 1; } }
+struct B : IModel { float eval() { return 2; } }
+IModel pick(bool b) { if (b) return A(); return B(); }
+public float run(bool b) { return pick(b).eval(); }
+#endif"#},
+        "dynamic-dispatch":"error", "dynamic-dispatch-prefix":["app."]
+    });
+    let allowed = request(&mut child, &input);
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    input["dynamic-dispatch-prefix"] = serde_json::json!(["other."]);
+    let denied = request(&mut child, &input);
+    assert_eq!(denied["ok"], false, "{denied}");
+    assert_eq!(denied["messages"][0]["file"], "shared.h");
+    assert_eq!(denied["messages"][0]["code"], 50102);
+    assert!(child.wait_with_output().unwrap().status.success());
+}

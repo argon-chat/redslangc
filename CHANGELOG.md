@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.10.0 (2026-12-24)
+
+- `redslangc --serve` answers many requests in one process. Each message in both directions is
+  a 4-byte little-endian length and that many bytes of UTF-8 JSON: a `--request` object in, the
+  usual output back. A request can name its `dxc`. A recompile of a small shader takes
+  milliseconds instead of the third of a second a new process needs. Rust callers get the same
+  cache with `Compiler::compile_cached`.
+- The server keeps imported modules as checked IR, up to 32 MiB, and uses them only while every
+  file and search result behind them is unchanged. It covers WGSL, and with
+  `no-line-directives` also HLSL, Metal, GLSL, DXIL and DXBC.
+- Every result lists `dependencies` (the files read), `missing` (the ones not found, with the
+  line that asked) and `probed` (disk paths where a new file would take over an import).
+- `--dynamic-dispatch warn|error` reports the places where Slang emits runtime dispatch,
+  optionally only for modules with a `--dynamic-dispatch-prefix`.
+- `--declarations` adds `visibility`, `interface` and `extension` entries and the
+  `conformances` of structs and extensions. Reflection adds a namespace-qualified `fullName`
+  beside `name`.
+- `invariant` on a vertex shader's `SV_Position` output makes its depth match between passes on
+  every target.
+- C++ kernels inline the invocation into the group loop and read descriptors once per dispatch.
+  A simple per-texel kernel runs 5 times faster with MSVC. A dispatch can now return 3, when a
+  large parameter block could not be allocated.
+- Two modules of one compile that declare the same name are an error naming both files. They
+  used to share code silently or crash the compiler.
+- An empty source, very deep expressions, `double` in WGSL and `Interlocked*` in WGSL give an
+  error with a file and line. The one for `Interlocked*` names the `Atomic<T>` method to use.
+- `__include` works in a module whose quoted name has a slash. A fragment shader written before
+  the vertex shader it shares a nested struct with no longer crashes the WGSL target.
+- A Mac without the Metal Toolchain gets one `unavailable` reason for `metallib` instead of an
+  error per shader.
+
 ## 0.9.0 (2026-12-20)
 
 - `-t cpp` and Rust's `Target::Cpp` compile compute kernels to standalone C++17 with

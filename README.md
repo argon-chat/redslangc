@@ -66,6 +66,11 @@ to its layout. `reflection` still describes the first target. `--no-reflection` 
 keys null. `diagnostics` holds the compiler text and `messages` the same diagnostics parsed
 into `severity`, `file`, `line`, `column`, `code` and `message`.
 
+In both `reflection` and `reflections`, named types keep their short `name` and add a
+namespace-qualified `fullName`. For example, `orbit.sim.Particle` has `"name": "Particle"`
+and `"fullName": "orbit.sim.Particle"`. This includes nested fields, a constant buffer's
+`elementType` and a structured buffer's `resultType`.
+
 The exit status is 0 on success, 1 when the shader has errors (the JSON still says why), 2 for
 bad arguments and 3 for everything else. `redslangc --help` lists every option; the matrix layout
 defaults to row-major and can be changed with `--matrix-layout column-major`.

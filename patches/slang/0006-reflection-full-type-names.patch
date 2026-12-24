@@ -1,0 +1,98 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 6] Include qualified names in type reflection JSON
+
+Keep the short name and ask TypeReflection for the full spelling in both
+layout and type records, including nested buffer element types.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/source/slang/slang-reflection-json.cpp b/source/slang/slang-reflection-json.cpp
+index b630696..6dc0a0c 100644
+--- a/source/slang/slang-reflection-json.cpp
++++ b/source/slang/slang-reflection-json.cpp
+@@ -313,11 +313,23 @@ static void emitReflectionVarBindingInfoJSON(
+     }
+ }
+ 
+-static void emitReflectionNameInfoJSON(PrettyWriter& writer, char const* name)
++static void emitReflectionNameInfoJSON(
++    PrettyWriter& writer,
++    char const* name,
++    slang::TypeReflection* type = nullptr)
+ {
+     // TODO: deal with escaping special characters if/when needed
+     writer << "\"name\": ";
+     writer.writeEscapedString(UnownedStringSlice(name));
++    ComPtr<ISlangBlob> fullName;
++    if (type && SLANG_SUCCEEDED(type->getFullName(fullName.writeRef())))
++    {
++        writer.maybeComma();
++        writer << "\"fullName\": ";
++        writer.writeEscapedString(UnownedStringSlice(
++            static_cast<const char*>(fullName->getBufferPointer()),
++            fullName->getBufferSize()));
++    }
+ }
+ 
+ static void emitUserAttributes(PrettyWriter& writer, slang::VariableReflection* var);
+@@ -765,6 +777,11 @@ static void emitReflectionTypeInfoJSON(
+ 
+             auto structType = type;
+             reflectionTracker.recordVisitedType(structType);
++            if (auto name = structType->getName())
++            {
++                emitReflectionNameInfoJSON(writer, name, structType);
++                writer.maybeComma();
++            }
+             writer << "\"fields\": [\n";
+             writer.indent();
+ 
+@@ -787,19 +804,19 @@ static void emitReflectionTypeInfoJSON(
+         writer.maybeComma();
+         writer << "\"kind\": \"GenericTypeParameter\"";
+         writer.maybeComma();
+-        emitReflectionNameInfoJSON(writer, type->getName());
++        emitReflectionNameInfoJSON(writer, type->getName(), type);
+         break;
+     case slang::TypeReflection::Kind::Interface:
+         writer.maybeComma();
+         writer << "\"kind\": \"Interface\"";
+         writer.maybeComma();
+-        emitReflectionNameInfoJSON(writer, type->getName());
++        emitReflectionNameInfoJSON(writer, type->getName(), type);
+         break;
+     case slang::TypeReflection::Kind::Feedback:
+         writer.maybeComma();
+         writer << "\"kind\": \"Feedback\"";
+         writer.maybeComma();
+-        emitReflectionNameInfoJSON(writer, type->getName());
++        emitReflectionNameInfoJSON(writer, type->getName(), type);
+         break;
+     case slang::TypeReflection::Kind::DynamicResource:
+         writer.maybeComma();
+@@ -989,7 +1006,7 @@ static void emitReflectionTypeLayoutKindInfoJSON(
+             if (auto name = structTypeLayout->getName())
+             {
+                 writer.maybeComma();
+-                emitReflectionNameInfoJSON(writer, name);
++                emitReflectionNameInfoJSON(writer, name, structTypeLayout->getType());
+             }
+             writer.maybeComma();
+             writer << "\"fields\": [\n";
+@@ -1056,14 +1073,14 @@ static void emitReflectionTypeLayoutKindInfoJSON(
+         writer << "\"kind\": \"GenericTypeParameter\"";
+ 
+         writer.maybeComma();
+-        emitReflectionNameInfoJSON(writer, typeLayout->getName());
++        emitReflectionNameInfoJSON(writer, typeLayout->getName(), typeLayout->getType());
+         break;
+     case slang::TypeReflection::Kind::Interface:
+         writer.maybeComma();
+         writer << "\"kind\": \"Interface\"";
+ 
+         writer.maybeComma();
+-        emitReflectionNameInfoJSON(writer, typeLayout->getName());
++        emitReflectionNameInfoJSON(writer, typeLayout->getName(), typeLayout->getType());
+         break;
+ 
+     case slang::TypeReflection::Kind::Resource:

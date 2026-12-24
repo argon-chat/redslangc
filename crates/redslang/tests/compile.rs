@@ -660,3 +660,36 @@ fn reflection_says_a_texture_is_a_depth_texture() {
     assert_eq!(shadow("depth"), Some(Value::Bool(true)));
     assert_eq!(shadow("plain"), None);
 }
+
+#[test]
+fn qualified_names_reach_nested_fields_and_buffer_elements() {
+    let source = r#"
+        namespace orbit { namespace sim {
+            struct Particle { float4 position; };
+            struct Frame { Particle first; };
+        } }
+        ConstantBuffer<orbit.sim.Frame> frame;
+        StructuredBuffer<orbit.sim.Particle> particles;
+        [shader("fragment")] float4 main() : SV_Target {
+            return frame.first.position + particles[0].position;
+        }
+    "#;
+    let request = Request::new("types.slang", source)
+        .target(Target::Hlsl)
+        .target(Target::Wgsl);
+    let output = Compiler::new().unwrap().compile(&request).unwrap();
+    for target in [Target::Hlsl, Target::Wgsl] {
+        let json = reflection(&output, target);
+        let params = &json["parameters"];
+        let frame = &params[0]["type"]["elementType"];
+        assert_eq!(frame["name"], "Frame");
+        assert_eq!(frame["fullName"], "orbit.sim.Frame");
+        for particle in [
+            &frame["fields"][0]["type"],
+            &params[1]["type"]["resultType"],
+        ] {
+            assert_eq!(particle["name"], "Particle");
+            assert_eq!(particle["fullName"], "orbit.sim.Particle");
+        }
+    }
+}

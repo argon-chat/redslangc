@@ -1,11 +1,27 @@
 
+#undef SLANG_FORCE_INLINE
+#if defined(_MSC_VER)
+#define SLANG_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define SLANG_FORCE_INLINE inline __attribute__((always_inline))
+#else
+#define SLANG_FORCE_INLINE inline
+#endif
 #undef SLANG_PRELUDE_EXPORT
-#define SLANG_PRELUDE_EXPORT static
+#define SLANG_PRELUDE_EXPORT static SLANG_FORCE_INLINE
 #if defined(_WIN32)
 #define REDSLANG_EXPORT extern "C" __declspec(dllexport)
 #else
 #define REDSLANG_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
+
+struct RedBlockStorage {
+    char* data;
+    explicit RedBlockStorage(size_t size) : data(static_cast<char*>(malloc(size))) {}
+    RedBlockStorage(const RedBlockStorage&) = delete;
+    RedBlockStorage& operator=(const RedBlockStorage&) = delete;
+    ~RedBlockStorage() { free(data); }
+};
 
 struct RedTexture {
     void* data;
@@ -17,13 +33,16 @@ struct RedTexture {
 static_assert(sizeof(void*) == 8 && sizeof(RedTexture) == 32);
 static_assert(sizeof(StructuredBuffer<float>) == 16 && sizeof(ComputeVaryingInput) == 24);
 
-static bool redTextureValid(const void* block, size_t offset, uint32_t format, size_t pixelSize) {
+static bool redBindTexture(char* slot, RedTexture* local, uint32_t format, size_t pixelSize) {
     const RedTexture* t;
-    memcpy(&t, static_cast<const char*>(block) + offset, sizeof(t));
-    return t && t->data && t->format == format && t->width && t->height &&
-        t->rowStride <= UINT64_MAX / t->height &&
-        t->rowStride >= t->width * pixelSize && !(t->rowStride % 4) &&
-        !(reinterpret_cast<uintptr_t>(t->data) % 4);
+    memcpy(&t, slot, sizeof(t));
+    if (!t) return false;
+    memcpy(local, t, sizeof(*local));
+    memcpy(slot, &local, sizeof(local));
+    return local->data && local->format == format && local->width && local->height &&
+        local->rowStride <= UINT64_MAX / local->height &&
+        local->rowStride >= local->width * pixelSize && !(local->rowStride % 4) &&
+        !(reinterpret_cast<uintptr_t>(local->data) % 4);
 }
 
 // Slang's default texture uses a virtual interface. Keep its one-pointer layout.

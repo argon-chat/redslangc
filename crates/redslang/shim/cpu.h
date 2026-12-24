@@ -167,7 +167,10 @@ private:
                 auto bytes = ((format - 1) % 4 + 1) * 4;
                 abi_ += R"(,"kind":"texture2D","format":)" + std::to_string(format) +
                     R"(,"pixelStride":)" + std::to_string(bytes);
-                checks += "    if (!redTextureValid(" + block + ", " + std::to_string(p->getOffset()) +
+                auto offset = std::to_string(p->getOffset());
+                auto local = block + "Texture" + offset;
+                checks += "    RedTexture " + local + ";\n"
+                    "    if (!redBindTexture(" + block + "Block + " + offset + ", &" + local +
                     ", " + std::to_string(format) + ", " + std::to_string(bytes) + ")) return 2;\n";
                 return true;
             }
@@ -188,6 +191,7 @@ private:
     template<typename Scope>
     bool block(Scope* scope, const std::string& name, std::string& checks) {
         size_t end = 0, alignment = 1;
+        bool resources = false;
         abi_ += R"({"parameters":[)";
         for (unsigned i = 0; i < scope->getParameterCount(); ++i) {
             auto p = scope->getParameterByIndex(i);
@@ -199,6 +203,7 @@ private:
             abi_ += R"(,"offset":)" + std::to_string(p->getOffset()) +
                 R"(,"size":)" + std::to_string(type->getSize());
             if (!parameter(p, name, checks)) return false;
+            resources |= type->getKind() == Kind::Resource || type->getKind() == Kind::ConstantBuffer;
             abi_ += '}';
             size_t next = p->getOffset() + type->getSize();
             if (next > end) end = next;
@@ -207,6 +212,22 @@ private:
         }
         size_t size = (end + alignment - 1) / alignment * alignment;
         abi_ += R"(],"size":)" + std::to_string(size) + R"(,"alignment":)" + std::to_string(alignment) + "}";
+        if (resources) {
+            auto local = name + "Block";
+            auto bytes = std::to_string(size);
+            std::string storage;
+            if (size <= 16384) {
+                storage = "    alignas(" + std::to_string(alignment) + ") char " +
+                    local + "[" + bytes + "];\n";
+            } else {
+                storage = "    RedBlockStorage " + local + "Storage(" + bytes + ");\n"
+                    "    char* " + local + " = " + local + "Storage.data;\n"
+                    "    if (!" + local + ") return 3;\n";
+            }
+            checks.insert(0, storage +
+                "    memcpy(" + local + ", " + name + ", " + bytes + ");\n"
+                "    " + name + " = " + local + ";\n");
+        }
         if (size) checks.insert(0, "    if (!" + name + ") return 1;\n");
         return true;
     }

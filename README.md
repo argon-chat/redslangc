@@ -401,15 +401,15 @@ int32_t scale_128(float *values) {
   ASCII entry names. All exports use the platform C calling convention and 64-bit pointers.
 - `range` stores start XYZ followed by exclusive end XYZ in **workgroups**. Group IDs
   are absolute. Split any axis into disjoint ranges on host threads. Each call runs
-  synchronously and keeps its dispatch state on the stack. The host must prevent data
-  races and guard partial groups in the shader. An empty range runs no threads.
+  synchronously. The host must prevent data races and guard partial groups in the shader.
+  An empty range runs no threads.
 - `globals` points to the block in `cpp.globals`. `uniforms` points to the entry's block
   for parameters declared `uniform` on that function. Pass null for empty blocks. Each
   block has byte `size`, `alignment` and `parameters` with `name`, byte `offset`, `size`
   and `kind`. Use natural alignment and little-endian data. Keep all storage alive for
-  the call. A return value of 0 means success, 1 means a required argument is null and
-  2 means an invalid texture descriptor. Buffer bounds and pointer validity are the
-  caller's responsibility.
+  the call. A return value of 0 means success, 1 means a required argument is null,
+  2 means an invalid texture descriptor and 3 means allocation failed for a large block.
+  Buffer bounds and pointer validity are the caller's responsibility.
 
 | Parameter kind | Field in the block |
 | --- | --- |
@@ -438,6 +438,11 @@ declarations consistent with the option. For example, a structured-buffer elemen
 `float3 v; float2x3 m; float s;` has offsets 0, 12, 36 and stride 40 on CPU. With default
 layout the same shader's WGSL has offsets 0, 16, 48 and stride 64. Use each target's
 reflection when packing data.
+
+Dispatch snapshots blocks containing resource descriptors once and inlines the invocation
+into the group loop. Snapshots up to 16 KiB use the stack. Larger blocks use the heap.
+Keep parameter blocks and texture descriptors unchanged during dispatch. Writable buffers
+may point at the same storage. Their contents remain live throughout the call.
 
 Use independent compute invocations. Workgroup synchronization, communication through
 `groupshared`, wave operations, derivatives, samplers, resource arrays and other texture

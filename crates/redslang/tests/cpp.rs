@@ -455,3 +455,71 @@ fn imported_function() {
         assert_eq!(dst, std::array::from_fn(|i| i as u32 * 7 + 3));
     });
 }
+
+#[test]
+fn compute_body_is_inline_and_dispatch_captures_descriptors() {
+    let output = compile(Request::new("texture.slang", TEXTURE));
+    let cpp = output.targets[0].text().unwrap();
+    assert!(cpp.contains("SLANG_FORCE_INLINE void _redslang_impl_0("));
+    let dispatch = cpp
+        .split_once("int32_t redslang_v1_dispatch_filterPixels(")
+        .unwrap()
+        .1;
+    let setup = dispatch.split_once("redslang_impl_0(&input").unwrap().0;
+    assert!(setup.contains("memcpy(globalsBlock, globals,"));
+    assert_eq!(setup.matches("redBindTexture(").count(), 2);
+}
+
+#[test]
+fn large_inline_uniforms_do_not_require_a_large_dispatch_stack() {
+    let source = r#"
+        uniform uint table[524288];
+        RWStructuredBuffer<uint> dst;
+        [shader("compute")][numthreads(1,1,1)]
+        void lookup() { dst[0] = table[524287]; }
+    "#;
+    run("large", Request::new("large.slang", source), |functions| {
+        let mut dst = [0u32];
+        let mut globals = vec![0usize; 524288 / 2 + 2];
+        globals[524288 / 2 - 1] = 42usize << 32;
+        globals[524288 / 2] = dst.as_mut_ptr() as usize;
+        globals[524288 / 2 + 1] = 1;
+        // SAFETY: the aligned block holds the inline table and a one-element buffer.
+        let status = unsafe {
+            functions[0](
+                [0, 0, 0, 1, 1, 1].as_ptr(),
+                globals.as_ptr().cast(),
+                ptr::null(),
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(dst, [42]);
+    });
+}
+
+#[test]
+fn aliased_writable_buffers_observe_stores_in_the_same_invocation() {
+    let shader = r#"
+        RWStructuredBuffer<uint> a;
+        [shader("compute")][numthreads(8,1,1)]
+        void update(uint3 id : SV_DispatchThreadID, uniform RWStructuredBuffer<uint> b) {
+            a[id.x] += id.x;
+            b[id.x] = 3u * b[id.x];
+        }
+    "#;
+    run("alias", Request::new("alias.slang", shader), |functions| {
+        let mut dst = [5u32; 24];
+        let globals = Buffer::new(&mut dst);
+        let uniforms = Buffer::new(&mut dst);
+        // SAFETY: both descriptors cover the same 24 elements, one per invocation.
+        let status = unsafe {
+            functions[0](
+                [0, 0, 0, 3, 1, 1].as_ptr(),
+                (&raw const globals).cast(),
+                (&raw const uniforms).cast(),
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(dst, std::array::from_fn(|i| (5 + i as u32) * 3));
+    });
+}

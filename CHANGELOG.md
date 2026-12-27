@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.11.0 (2026-12-28)
+
+### Breaking changes
+
+- Repeating an interface conformance on a struct or non-generic extension now produces
+  error 56118 with both locations, even across imports and without `--declarations`.
+  Slang handles conditional conformances on generic extensions.
+- Declaration consumers can encounter five more values of `kind` — `enumCase`, `typeAlias`,
+  `class`, `property` and `subscript`.
+- A `generic` lists its inner declaration first in `children`. For a generic function this
+  is the `func` with its signature and parameters. An interface method `X` with a body can
+  also have a generated generic sibling named `X$defaultImpl`.
+
+### Declaration reflection
+
+- `--declarations` and `--serve` report qualified names, documentation, structured
+  `returnType` and `typeInfo`, parameter directions, defaults and user attributes.
+  The existing string-valued `type` remains available. Generic declarations expose
+  `genericParameters` and `constraints`, including `where optional`.
+- Definitions have an overload-aware `id`, direct `references` and a `fingerprint` of
+  preprocessed tokens and transitive dependencies across loaded source modules.
+  Types include all their loaded extensions to account for implicit dispatch.
+  Cache compiled code with the compiler version, target, options, entry-point binding
+  layout and binary module contents as separate inputs.
+- Deep namespace trees retain their declarations in library, CLI and server responses.
+
+### C++ target
+
+- A kernel can take a `ParameterBlock<T>` of plain fixed-size data. The `parameterBlock`
+  binding holds a pointer to the data. Unsupported nested resources produce a diagnostic
+  naming the field and the reason.
+
 ## 0.10.3 (2026-12-24)
 
 - The import cache of `redslangc --serve` keeps modules that compile with warnings and returns

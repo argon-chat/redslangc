@@ -1145,6 +1145,29 @@ fn cold_and_warm(child: &mut std::process::Child, input: &Value) -> Value {
 }
 
 #[test]
+fn cli_forwards_deep_declarations() {
+    #[derive(serde::Deserialize)]
+    struct Response<'a> {
+        #[serde(borrow)]
+        declarations: &'a serde_json::value::RawValue,
+    }
+    let source = format!(
+        "{}struct Leaf {{}};{}\n{SHADER}",
+        "namespace N {".repeat(110),
+        "}".repeat(110)
+    );
+    let output = run_with_stdin(&["-t", "wgsl", "--declarations"], &source);
+    assert!(output.status.success());
+    let response: Response<'_> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        response
+            .declarations
+            .get()
+            .contains(&format!("{}Leaf", "N.".repeat(110)))
+    );
+}
+
+#[test]
 fn server_joins_cached_and_fresh_definition_graphs() {
     use serde_json::json;
     let mut child = server();

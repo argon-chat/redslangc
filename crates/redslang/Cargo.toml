@@ -33,6 +33,7 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
+serde_json = { version = "1", features = ["raw_value"] }
 naga = { version = "=31.0.1", features = ["wgsl-in"] }
 wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl", "dx12", "vulkan", "metal"] }
 pollster = "0.4"

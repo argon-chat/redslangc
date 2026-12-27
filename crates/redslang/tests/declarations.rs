@@ -271,6 +271,7 @@ fn imported_extension_changes_invalidate_users_of_a_cached_type() {
         let module = |name| &named(&result["modules"], name)["declarations"];
         let sample = named(module("types"), "Sample");
         let extension = named(module("impls"), "Sample");
+        assert!(extension.get("extensionTarget").is_none());
         assert!(
             sample["references"]
                 .as_array()
@@ -428,6 +429,36 @@ fn distinct_conditional_conformances_compile() {
         compiler.compile(&request).unwrap();
         compiler.compile(&request.declarations(true)).unwrap();
     }
+}
+
+#[test]
+fn deeply_nested_declarations_keep_their_fingerprints() {
+    use serde_json::value::RawValue;
+    use std::collections::BTreeMap;
+
+    fn first<'a>(object: &'a str, field: &str) -> &'a str {
+        let fields: BTreeMap<&str, &RawValue> = serde_json::from_str(object).unwrap();
+        let items: Vec<&RawValue> = serde_json::from_str(fields[field].get()).unwrap();
+        items[0].get()
+    }
+
+    let source = format!(
+        "{}struct Leaf {{}};{}\n{ENTRY}",
+        "namespace N {".repeat(110),
+        "}".repeat(110)
+    );
+    let request = Request::new("deep.slang", source)
+        .target(Target::Wgsl)
+        .declarations(true);
+    let output = Compiler::new().unwrap().compile(&request).unwrap();
+    let declarations = output.declarations.unwrap();
+    let mut node = first(first(&declarations, "modules"), "declarations");
+    for _ in 0..110 {
+        node = first(node, "children");
+    }
+    let leaf: Value = serde_json::from_str(node).unwrap();
+    assert_eq!(leaf["fullName"], format!("{}Leaf", "N.".repeat(110)));
+    assert!(leaf["fingerprint"].is_string());
 }
 
 #[test]

@@ -242,10 +242,11 @@ public:
         json_string(out_, module->getName());
         out_ += ",\"file\":";
         json_string(out_, module->getFilePath());
-        out_ += ",\"declarations\":";
+        out_ += ",\"declarations\":[";
         slang::extractDocumentation(module->getModuleReflection());
+        first_ = true;
         children(module->getModuleReflection());
-        out_ += '}';
+        out_ += "]}";
         return std::move(out_);
     }
 
@@ -272,32 +273,26 @@ private:
     }
 
     void children(slang::DeclReflection* decl) {
-        out_ += '[';
-        bool first = true;
         using K = slang::DeclReflection::Kind;
         if (decl && decl->getKind() == K::Generic) {
             auto generic = decl->asGeneric();
             auto inner = generic ? generic->getInnerDecl() : nullptr;
             if (inner && (kind_name(inner->getKind()) || slang::additionalDeclKind(inner))) {
                 declaration(inner);
-                first = false;
             }
         }
-        list(decl, first);
-        out_ += ']';
+        list(decl);
     }
 
-    void list(slang::DeclReflection* decl, bool& first) {
+    void list(slang::DeclReflection* decl) {
         unsigned count = decl ? decl->getChildrenCount() : 0;
         for (unsigned i = 0; i < count; ++i) {
             slang::DeclReflection* child = decl->getChild(i);
             if (!child) continue;
             if (!kind_name(child->getKind()) && !slang::additionalDeclKind(child)) {
-                if (is_included_file(decl, child)) list(child, first);
+                if (is_included_file(decl, child)) list(child);
                 continue;
             }
-            if (!first) out_ += ',';
-            first = false;
             declaration(child);
         }
     }
@@ -430,6 +425,8 @@ private:
     std::string references_, parameters_, constraints_;
 
     void declaration(slang::DeclReflection* decl) {
+        if (!first_) out_ += ',';
+        first_ = false;
         using K = slang::DeclReflection::Kind;
         K kind = decl->getKind();
         out_ += "{\"kind\":\"";
@@ -494,16 +491,19 @@ private:
         default:
             break;
         }
-        if (kind != K::Variable) {
-            out_ += ",\"children\":";
-            children(decl);
-        }
+        // Flat preorder for the module cache. A null ends each child list.
+        if (kind != K::Variable) out_ += ",\"children\":true";
         out_ += '}';
+        if (kind != K::Variable) {
+            children(decl);
+            out_ += ",null";
+        }
     }
 
     slang::ISession* session_;
     slang::ProgramLayout* layout_;
     std::vector<Interface> interfaces_;
+    bool first_ = true;
     std::string out_;
 };
 

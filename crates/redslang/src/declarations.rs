@@ -1,6 +1,7 @@
 //! Complete the graph only after cached and newly compiled modules have been joined.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -16,8 +17,17 @@ struct Definition {
 type Graph = BTreeMap<String, Definition>;
 type Extensions = BTreeMap<String, BTreeSet<String>>;
 
-fn index(list: &mut [Value], scope: &str, graph: &mut Graph, extensions: &mut Extensions) {
+fn index(list: &mut [Value], graph: &mut Graph, extensions: &mut Extensions) {
+    let mut scopes = vec![String::new()];
+    let mut inner = false;
     for decl in list {
+        if decl.is_null() {
+            scopes.pop();
+            inner = false;
+            continue;
+        }
+        // The first child of a generic shares its enclosing scope.
+        let scope = &scopes[scopes.len() - 1 - usize::from(inner)];
         let name = decl["name"].as_str().unwrap_or_default();
         let full = if scope.is_empty() || decl["kind"] == "extension" {
             name.to_owned()
@@ -47,16 +57,9 @@ fn index(list: &mut [Value], scope: &str, graph: &mut Graph, extensions: &mut Ex
                 );
             }
         }
-        let generic = decl["kind"] == "generic";
-        if let Some(children) = decl.get_mut("children").and_then(Value::as_array_mut) {
-            // The first child of a generic is its inner definition. Remaining
-            // children (e.g. value parameters) live inside the generic's scope.
-            if generic && !children.is_empty() {
-                index(&mut children[..1], scope, graph, extensions);
-                index(&mut children[1..], &full, graph, extensions);
-            } else {
-                index(children, &full, graph, extensions);
-            }
+        inner = decl["kind"] == "generic";
+        if decl["children"] == true {
+            scopes.push(full);
         }
     }
 }
@@ -132,18 +135,51 @@ fn fingerprints(graph: &Graph) -> BTreeMap<&str, String> {
     result
 }
 
-fn annotate(list: &mut [Value], graph: &Graph, hashes: &BTreeMap<&str, String>) {
-    for decl in list {
+// Keep the declaration tree flat through decoding, annotation and drop. Only
+// the public JSON has nested children, with no call frame per namespace.
+fn write_module(
+    out: &mut String,
+    module: &mut Value,
+    graph: &Graph,
+    hashes: &BTreeMap<&str, String>,
+) {
+    let mut list = module
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("declarations")
+        .unwrap();
+    write!(out, "{module}").unwrap();
+    out.pop();
+    out.push_str(",\"declarations\":[");
+    let mut first = true;
+    for decl in list.as_array_mut().unwrap() {
+        if decl.is_null() {
+            out.push_str("]}");
+            first = false;
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
         if let Some(id) = decl["id"].as_str() {
             let node = &graph[id];
             decl["fingerprint"] = Value::from(hashes[id].as_str());
             decl["references"] =
                 Value::Array(node.references.iter().cloned().map(Value::String).collect());
         }
-        if let Some(children) = decl.get_mut("children").and_then(Value::as_array_mut) {
-            annotate(children, graph, hashes);
+        let children = decl
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("children")
+            .is_some();
+        write!(out, "{decl}").unwrap();
+        if children {
+            out.pop();
+            out.push_str(",\"children\":[");
         }
+        first = children;
     }
+    out.push_str("]}");
 }
 
 pub(crate) fn resolve(json: &str) -> Result<String, crate::Error> {
@@ -158,7 +194,6 @@ pub(crate) fn resolve(json: &str) -> Result<String, crate::Error> {
     for module in &mut *modules {
         index(
             module["declarations"].as_array_mut().unwrap(),
-            "",
             &mut graph,
             &mut extensions,
         );
@@ -179,12 +214,14 @@ pub(crate) fn resolve(json: &str) -> Result<String, crate::Error> {
         }
     }
     let hashes = fingerprints(&graph);
-    for module in modules {
-        annotate(
-            module["declarations"].as_array_mut().unwrap(),
-            &graph,
-            &hashes,
-        );
+    let mut out = String::with_capacity(json.len());
+    out.push_str("{\"modules\":[");
+    for (i, module) in modules.iter_mut().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        write_module(&mut out, module, &graph, &hashes);
     }
-    Ok(output.to_string())
+    out.push_str("]}");
+    Ok(out)
 }

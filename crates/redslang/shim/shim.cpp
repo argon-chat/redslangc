@@ -3,6 +3,7 @@
 
 #define SLANG_STATIC
 #include "slang.h"
+#include "slang-declarations.h"
 #include "slang-com-ptr.h"
 #include "slang-tag-version.h"
 
@@ -225,7 +226,7 @@ void json_float(std::string& out, float f) {
 // The declarations of a module a compile loaded, as JSON: each declaration's kind, name, where
 // it is written, its user-defined attributes in the shape Slang's reflection JSON gives them, a
 // variable's type, and which of the requested interfaces a struct conforms to.
-class Declarations {
+class Declarations final : private slang::DeclarationSink {
 public:
     Declarations(slang::ISession* session, slang::ProgramLayout* layout, const rs_request& req)
         : session_(session), layout_(layout) {
@@ -241,9 +242,11 @@ public:
         json_string(out_, module->getName());
         out_ += ",\"file\":";
         json_string(out_, module->getFilePath());
-        out_ += ",\"declarations\":";
+        out_ += ",\"declarations\":[";
+        slang::extractDocumentation(module->getModuleReflection());
+        first_ = true;
         children(module->getModuleReflection());
-        out_ += '}';
+        out_ += "]}";
         return std::move(out_);
     }
 
@@ -270,33 +273,26 @@ private:
     }
 
     void children(slang::DeclReflection* decl) {
-        out_ += '[';
-        bool first = true;
         using K = slang::DeclReflection::Kind;
         if (decl && decl->getKind() == K::Generic) {
             auto generic = decl->asGeneric();
             auto inner = generic ? generic->getInnerDecl() : nullptr;
-            if (inner && (inner->getKind() == K::Interface || inner->getKind() == K::Extension ||
-                          inner->getKind() == K::Struct)) {
+            if (inner && (kind_name(inner->getKind()) || slang::additionalDeclKind(inner))) {
                 declaration(inner);
-                first = false;
             }
         }
-        list(decl, first);
-        out_ += ']';
+        list(decl);
     }
 
-    void list(slang::DeclReflection* decl, bool& first) {
+    void list(slang::DeclReflection* decl) {
         unsigned count = decl ? decl->getChildrenCount() : 0;
         for (unsigned i = 0; i < count; ++i) {
             slang::DeclReflection* child = decl->getChild(i);
             if (!child) continue;
-            if (!kind_name(child->getKind())) {
-                if (is_included_file(decl, child)) list(child, first);
+            if (!kind_name(child->getKind()) && !slang::additionalDeclKind(child)) {
+                if (is_included_file(decl, child)) list(child);
                 continue;
             }
-            if (!first) out_ += ',';
-            first = false;
             declaration(child);
         }
     }
@@ -354,7 +350,7 @@ private:
         out_ += ",\"conformances\":[";
         bool first = true;
         for (auto child : decl->getChildren()) {
-            if (child->getKind() != slang::DeclReflection::Kind::Inheritance) continue;
+            if (!child || child->getKind() != slang::DeclReflection::Kind::Inheritance) continue;
             auto base = child->getType();
             if (!base || base->getKind() != slang::TypeReflection::Kind::Interface) continue;
             if (!first) out_ += ',';
@@ -364,11 +360,78 @@ private:
         out_ += ']';
     }
 
+    static void type_info(std::string& out, slang::TypeReflection* type) {
+        out += R"({"name":)";
+        json_string(out, type ? type->getName() : nullptr);
+        out += R"(,"fullName":)";
+        json_string(out, full_name(type).c_str());
+        out += '}';
+    }
+
+    void definition(const char* id, const char* digest) override {
+        out_ += R"(,"id":)";
+        json_string(out_, id);
+        out_ += R"(,"digest":)";
+        json_string(out_, digest);
+    }
+
+    void reference(const char* id) override {
+        if (!references_.empty()) references_ += ',';
+        json_string(references_, id);
+    }
+
+    void extensionTarget(const char* id) override {
+        out_ += R"(,"extensionTarget":)";
+        json_string(out_, id);
+    }
+
+    void documentation(const char* text) override {
+        out_ += R"(,"documentation":)";
+        json_string(out_, text);
+    }
+
+    void parameter(const char* mode, const char* expression) override {
+        out_ += R"(,"direction":)";
+        json_string(out_, mode);
+        out_ += expression ? R"(,"hasDefault":true,"defaultExpression":)" : R"(,"hasDefault":false)";
+        if (expression) json_string(out_, expression);
+    }
+
+    void genericParameter(const char* name, slang::TypeReflection* value) override {
+        if (!parameters_.empty()) parameters_ += ',';
+        parameters_ += R"({"name":)";
+        json_string(parameters_, name);
+        if (value) {
+            parameters_ += R"(,"kind":"value","type":)";
+            type_info(parameters_, value);
+        } else {
+            parameters_ += R"(,"kind":"type")";
+        }
+        parameters_ += '}';
+    }
+
+    void constraint(slang::TypeReflection* sub, slang::TypeReflection* sup,
+                    bool optional, bool equality, bool where) override {
+        if (!constraints_.empty()) constraints_ += ',';
+        constraints_ += R"({"sub":)";
+        type_info(constraints_, sub);
+        constraints_ += R"(,"sup":)";
+        type_info(constraints_, sup);
+        constraints_ += optional ? R"(,"optional":true)" : R"(,"optional":false)";
+        constraints_ += equality ? R"(,"relation":"==")" : R"(,"relation":":")";
+        constraints_ += where ? R"(,"where":true})" : R"(,"where":false})";
+    }
+
+    std::string references_, parameters_, constraints_;
+
     void declaration(slang::DeclReflection* decl) {
+        if (!first_) out_ += ',';
+        first_ = false;
         using K = slang::DeclReflection::Kind;
         K kind = decl->getKind();
         out_ += "{\"kind\":\"";
-        out_ += kind_name(kind);
+        auto label = kind_name(kind);
+        out_ += label ? label : slang::additionalDeclKind(decl);
         out_ += "\",\"name\":";
         if (kind == K::Extension)
             json_string(out_, full_name(decl->getType()).c_str());
@@ -382,15 +445,27 @@ private:
             json_string(out_, at.filePath);
             out_ += ",\"line\":" + std::to_string(at.line) + ",\"column\":" + std::to_string(at.column);
         }
+        references_.clear();
+        parameters_.clear();
+        constraints_.clear();
+        slang::reflectDefinition(decl, *this);
+        if (!references_.empty()) out_ += R"(,"references":[)" + references_ + "]";
         switch (kind) {
+        case K::Generic:
+            out_ += R"(,"genericParameters":[)" + parameters_ + R"(],"constraints":[)" + constraints_ + "]";
+            break;
         case K::Func:
             attributes(decl->asFunction());
+            out_ += R"(,"returnType":)";
+            type_info(out_, decl->asFunction()->getReturnType());
             break;
         case K::Variable:
             attributes(decl->asVariable());
             if (auto name = full_name(decl->asVariable()->getType()); !name.empty()) {
                 out_ += ",\"type\":";
                 json_string(out_, name.c_str());
+                out_ += R"(,"typeInfo":)";
+                type_info(out_, decl->asVariable()->getType());
             }
             break;
         case K::Interface:
@@ -416,18 +491,69 @@ private:
         default:
             break;
         }
-        if (kind != K::Variable) {
-            out_ += ",\"children\":";
-            children(decl);
-        }
+        // Flat preorder for the module cache. A null ends each child list.
+        if (kind != K::Variable) out_ += ",\"children\":true";
         out_ += '}';
+        if (kind != K::Variable) {
+            children(decl);
+            out_ += ",null";
+        }
     }
 
     slang::ISession* session_;
     slang::ProgramLayout* layout_;
     std::vector<Interface> interfaces_;
+    bool first_ = true;
     std::string out_;
 };
+
+// Check the complete loaded graph, even if the caller did not request declarations.
+// A failed compile from cached IR is replayed from source to recover both locations.
+bool check_conformances(slang::ISession* session, const Sink& sink) {
+    using K = slang::DeclReflection::Kind;
+    std::unordered_map<std::string, std::string> first;
+    std::vector<slang::DeclReflection*> work;
+    for (SlangInt i = 0; i < session->getLoadedModuleCount(); ++i)
+        work.push_back(session->getLoadedModule(i)->getModuleReflection());
+    bool valid = true;
+    for (size_t i = 0; i < work.size(); ++i) {
+        auto owner = work[i];
+        if (!owner || owner->getKind() == K::Func) continue;
+        if (owner->getKind() == K::Generic) {
+            if (auto g = owner->asGeneric()) work.push_back(g->getInnerDecl());
+            continue;
+        }
+        for (auto child : owner->getChildren()) {
+            if (!child) continue;
+            if (child->getKind() != K::Inheritance) {
+                if (child->getChildrenCount() || child->getKind() == K::Generic)
+                    work.push_back(child);
+                continue;
+            }
+            if (owner->getKind() != K::Extension && owner->getKind() != K::Struct) continue;
+            auto base = child->getType();
+            if (!base || base->getKind() != slang::TypeReflection::Kind::Interface) continue;
+            ComPtr<slang::IBlob> key;
+            slang::conformanceKey(owner, child, key.writeRef());
+            if (!key) continue;
+            slang::SourceLocation at{};
+            std::string location;
+            if (SLANG_SUCCEEDED(session->getDeclSourceLocation(child, &at)) && at.filePath)
+                location = std::string(at.filePath) + "(" + std::to_string(at.line) + "," +
+                           std::to_string(at.column) + "): ";
+            auto [previous, inserted] = first.emplace(
+                std::string(static_cast<const char*>(key->getBufferPointer()), key->getBufferSize()), location);
+            if (!inserted) {
+                const char* name = base->getName();
+                sink.text(RS_DIAGNOSTICS, 0, location +
+                    "error 56118: duplicate interface conformance to " + (name ? name : "<interface>") + "\n" +
+                    previous->second + "note: other conformance declared here\n");
+                valid = false;
+            }
+        }
+    }
+    return valid;
+}
 
 #include "cpu.h"
 
@@ -560,6 +686,8 @@ int32_t compile(slang::IGlobalSession* global, const rs_request& req, const Sink
             sink.text(RS_DECLARATIONS, i, text);
         }
     }
+
+    if (!check_conformances(session, sink)) return RS_COMPILE_FAILED;
 
     std::vector<ComPtr<slang::IEntryPoint>> entries;
     if (req.entry_point_count == 0) {

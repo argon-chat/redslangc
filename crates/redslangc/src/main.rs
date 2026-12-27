@@ -11,7 +11,7 @@ use redslang::{
     Optimization, Output, Request, Severity, Target, TargetSpec,
 };
 use serde::{Deserialize, Deserializer, de};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 
 mod codegen;
 
@@ -310,6 +310,24 @@ struct Sources {
     files: Vec<(String, Vec<u8>)>,
 }
 
+// Forward the compiler's JSON without decoding a potentially deep tree again.
+#[derive(serde::Serialize)]
+struct Response {
+    #[serde(flatten)]
+    fields: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declarations: Option<Box<RawValue>>,
+}
+
+impl From<Value> for Response {
+    fn from(fields: Value) -> Self {
+        Self {
+            fields,
+            declarations: None,
+        }
+    }
+}
+
 struct Failure {
     fatal: bool,
     code: u8,
@@ -409,7 +427,7 @@ fn serve(defaults: &Cli) -> Result<u8, Failure> {
             Ok((_, Some(value))) => (value, false),
             Ok((_, None)) => unreachable!("serve has no file output"),
             Err(e) => (
-                json!({"ok":false, "error":{"code":e.code, "message":e.message}}),
+                json!({"ok":false, "error":{"code":e.code, "message":e.message}}).into(),
                 e.fatal,
             ),
         };
@@ -431,7 +449,7 @@ fn execute(
     sources: Sources,
     codegen: Option<CodegenRequest>,
     compiler: &mut Option<Compiler>,
-) -> Result<(u8, Option<Value>), Failure> {
+) -> Result<(u8, Option<Response>), Failure> {
     let codegen = codegen
         .map(|c| {
             let (parse, request) = c.resolve(cli.dxc.clone()).map_err(Failure::usage)?;
@@ -474,7 +492,7 @@ fn execute(
                 "probed": [],
                 "codegen": value,
             });
-            return Ok((if ok { 0 } else { EXIT_COMPILE_ERROR }, Some(out)));
+            return Ok((if ok { 0 } else { EXIT_COMPILE_ERROR }, Some(out.into())));
         }
     }
     let source = sources.source.expect("checked above");
@@ -562,13 +580,9 @@ fn execute(
     if json_mode {
         let (mut value, mut code) = match &result {
             Ok(output) => (json_success(&cli, output), 0),
-            Err(Error::Compile {
-                diagnostics,
-                declarations,
-            }) => (
-                json_failure(&cli, diagnostics, declarations.as_deref()),
-                EXIT_COMPILE_ERROR,
-            ),
+            Err(Error::Compile { diagnostics, .. }) => {
+                (json_failure(&cli, diagnostics), EXIT_COMPILE_ERROR)
+            }
             Err(other) => return Err(Failure::compiler(other)),
         };
         value["dependencies"] = Value::Array(
@@ -618,7 +632,19 @@ fn execute(
         if let Ok(output) = &result {
             write_reflection(&cli, output)?;
         }
-        return Ok((code, Some(value)));
+        let mut response = Response::from(value);
+        if cli.declarations {
+            let declarations = match result {
+                Ok(output) => output.declarations,
+                Err(Error::Compile { declarations, .. }) => declarations,
+                Err(_) => unreachable!(),
+            };
+            response.declarations = Some(match declarations {
+                Some(json) => RawValue::from_string(json).map_err(|e| e.to_string())?,
+                None => RawValue::NULL.to_owned(),
+            });
+        }
+        return Ok((code, Some(response)));
     }
 
     let output = match result {
@@ -765,7 +791,7 @@ fn parse_request(
     Ok((sources, r.codegen))
 }
 
-fn print_json(value: &Value) -> Result<(), String> {
+fn print_json(value: &Response) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer(&mut stdout, value).map_err(|e| e.to_string())?;
     writeln!(stdout).map_err(|e| e.to_string())
@@ -834,20 +860,10 @@ fn json_success(cli: &Cli, output: &Output) -> Value {
             wgsl.map_or(Value::Null, codegen::wgsl_reflection),
         );
     }
-    insert_declarations(cli, &mut map, output.declarations.as_deref());
     Value::Object(map)
 }
 
-fn insert_declarations(cli: &Cli, map: &mut Map<String, Value>, declarations: Option<&str>) {
-    if cli.declarations {
-        let declarations = declarations
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or(Value::Null);
-        map.insert("declarations".into(), declarations);
-    }
-}
-
-fn json_failure(cli: &Cli, diagnostics: &Diagnostics, declarations: Option<&str>) -> Value {
+fn json_failure(cli: &Cli, diagnostics: &Diagnostics) -> Value {
     let mut map = Map::new();
     map.insert("ok".into(), Value::Bool(false));
     for spec in &cli.targets {
@@ -857,7 +873,6 @@ fn json_failure(cli: &Cli, diagnostics: &Diagnostics, declarations: Option<&str>
     map.insert("reflections".into(), Value::Null);
     map.insert("diagnostics".into(), Value::String(diagnostics.raw.clone()));
     map.insert("messages".into(), messages(diagnostics));
-    insert_declarations(cli, &mut map, declarations);
     Value::Object(map)
 }
 

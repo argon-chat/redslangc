@@ -1,0 +1,466 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 13] Reflect checked definitions and preprocessed token digests
+
+Preserve parser spans for ordinary defaults and hash preprocessed tokens
+before checking rewrites expressions. Expose semantic parameter modes,
+constraints, documentation, linkage names, conformance keys and resolved
+references. Keep source-only data out of serialized modules.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/include/slang-declarations.h b/include/slang-declarations.h
+new file mode 100644
+index 0000000..142be6a
+--- /dev/null
++++ b/include/slang-declarations.h
+@@ -0,0 +1,22 @@
++#pragma once
++#include "slang.h"
++
++namespace slang
++{
++// Strings and types are borrowed for the duration of the callback.
++struct DeclarationSink
++{
++    virtual void definition(const char* id, const char* digest) = 0;
++    virtual void reference(const char* id) = 0;
++    virtual void documentation(const char* text) = 0;
++    virtual void parameter(const char* direction, const char* expression) = 0;
++    virtual void genericParameter(const char* name, TypeReflection* valueType) = 0;
++    virtual void constraint(TypeReflection* sub, TypeReflection* sup,
++                            bool optional, bool equality, bool whereClause) = 0;
++};
++
++void extractDocumentation(DeclReflection* module);
++void reflectDefinition(DeclReflection* decl, DeclarationSink& sink);
++void conformanceKey(DeclReflection* owner, DeclReflection* base, ISlangBlob** key);
++const char* additionalDeclKind(DeclReflection* decl);
++}
+diff --git a/source/slang/ast/slang-ast-base.h b/source/slang/ast/slang-ast-base.h
+index c2efd2d..23f48de 100644
+--- a/source/slang/ast/slang-ast-base.h
++++ b/source/slang/ast/slang-ast-base.h
+@@ -773,6 +773,10 @@ public:
+ 
+     RefPtr<MarkupEntry> markup;
+ 
++    // Source-only metadata, omitted from serialized modules.
++    String definitionDigest;
++    String defaultExpression;
++
+     Name* getName() const { return nameAndLoc.name; }
+     SourceLoc getNameLoc() const { return nameAndLoc.loc; }
+     NameLoc getNameAndLoc() const { return nameAndLoc; }
+diff --git a/source/slang/ast/slang-ast-iterator.h b/source/slang/ast/slang-ast-iterator.h
+index e699ecd..0828a07 100644
+--- a/source/slang/ast/slang-ast-iterator.h
++++ b/source/slang/ast/slang-ast-iterator.h
+@@ -281,7 +281,11 @@ struct ASTIterator
+             iterator->maybeDispatchCallback(expr);
+         }
+         void visitReturnValExpr(ReturnValExpr* expr) { iterator->maybeDispatchCallback(expr); }
+-        void visitAddressOfExpr(AddressOfExpr* expr) { iterator->maybeDispatchCallback(expr); }
++        void visitAddressOfExpr(AddressOfExpr* expr)
++        {
++            iterator->maybeDispatchCallback(expr);
++            dispatchIfNotNull(expr->arg);
++        }
+ 
+         void visitAndTypeExpr(AndTypeExpr* expr)
+         {
+@@ -445,6 +449,9 @@ struct ASTIterator
+         void visitCompileTimeForStmt(CompileTimeForStmt* stmt)
+         {
+             iterator->maybeDispatchCallback(stmt);
++            iterator->visitExpr(stmt->rangeBeginExpr);
++            iterator->visitExpr(stmt->rangeEndExpr);
++            dispatchIfNotNull(stmt->body);
+         }
+ 
+         void visitSwitchStmt(SwitchStmt* stmt)
+@@ -524,7 +531,13 @@ struct ASTIterator
+             dispatchIfNotNull(stmt->statement);
+         }
+ 
+-        void visitGpuForeachStmt(GpuForeachStmt* stmt) { iterator->maybeDispatchCallback(stmt); }
++        void visitGpuForeachStmt(GpuForeachStmt* stmt)
++        {
++            iterator->maybeDispatchCallback(stmt);
++            iterator->visitExpr(stmt->device);
++            iterator->visitExpr(stmt->gridDims);
++            iterator->visitExpr(stmt->kernelCall);
++        }
+ 
+         void visitExpressionStmt(ExpressionStmt* stmt)
+         {
+@@ -552,6 +565,15 @@ void ASTIterator<CallbackFunc, FilterFunc>::visitDecl(DeclBase* decl)
+         visitStmt(funcDecl->body);
+         visitExpr(funcDecl->returnType.exp);
+     }
++    else if (auto group = as<DeclGroup>(decl))
++    {
++        for (auto item : group->decls)
++            visitDecl(item);
++    }
++    else if (auto item = as<EnumCaseDecl>(decl))
++    {
++        visitExpr(item->tagExpr);
++    }
+     else if (auto propertyDecl = as<PropertyDecl>(decl))
+     {
+         visitExpr(propertyDecl->type.exp);
+diff --git a/source/slang/parser/slang-parser.cpp b/source/slang/parser/slang-parser.cpp
+index 0624d39..e7bb1af 100644
+--- a/source/slang/parser/slang-parser.cpp
++++ b/source/slang/parser/slang-parser.cpp
+@@ -15,6 +15,7 @@
+ #include <float.h>
+ #include <limits>
+ #include <optional>
++#include "core/slang-crypto.h"
+ #include <type_traits>
+ 
+ namespace Slang
+@@ -138,6 +139,7 @@ public:
+     bool shouldDeferLambdaBodies = false;
+ 
+     TokenReader tokenReader;
++    const Token* declarationStart = nullptr;
+     DiagnosticSink* sink;
+     SourceLoc lastErrorLoc;
+     ParserOptions options;
+@@ -1672,6 +1674,7 @@ struct DeclaratorInfo
+     NameLoc nameAndLoc;
+     Modifiers semantics;
+     Expr* initializer = nullptr;
++    String initializerText;
+ };
+ 
+ // Add a member declaration to its container, and ensure that its
+@@ -2616,6 +2619,7 @@ static void CompleteVarDecl(Parser* parser, VarDeclBase* decl, DeclaratorInfo co
+     _addModifiers(decl, declaratorInfo.semantics);
+ 
+     decl->initExpr = declaratorInfo.initializer;
++    decl->defaultExpression = declaratorInfo.initializerText;
+ }
+ 
+ typedef unsigned int DeclaratorParseOptions;
+@@ -2844,6 +2848,7 @@ struct InitDeclarator
+     RefPtr<Declarator> declarator;
+     Modifiers semantics;
+     Expr* initializer = nullptr;
++    String initializerText;
+ };
+ 
+ // Parse a declarator plus optional semantics
+@@ -2855,13 +2860,42 @@ static InitDeclarator parseSemanticDeclarator(Parser* parser, DeclaratorParseOpt
+     return result;
+ }
+ 
++// Preserve the parser's exact expression span before type checking inserts casts.
++// A macro expansion can span multiple source views. Keep its expanded spelling then.
++static String expressionText(Parser* parser, const Token* begin)
++{
++    auto end = parser->tokenReader.m_cursor;
++    if (begin >= end)
++        return {};
++    auto manager = parser->sink->getSourceManager();
++    auto view = manager->findSourceViewRecursively(begin->loc);
++    auto last = end - 1;
++    if (view && view == manager->findSourceViewRecursively(last->loc))
++    {
++        auto start = view->getRange().getOffset(begin->loc);
++        auto stop = view->getRange().getOffset(last->loc) + last->getContentLength();
++        if (start < stop && stop <= view->getContent().getLength())
++            return String(view->getContent().subString(start, stop - start));
++    }
++    StringBuilder text;
++    for (auto token = begin; token != end; ++token)
++    {
++        if (token != begin)
++            text << " ";
++        text << token->getContent();
++    }
++    return text.produceString();
++}
++
+ // Parse a declarator plus optional semantics and initializer
+ static InitDeclarator parseInitDeclarator(Parser* parser, DeclaratorParseOptions options)
+ {
+     InitDeclarator result = parseSemanticDeclarator(parser, options);
+     if (AdvanceIf(parser, TokenType::OpAssign))
+     {
++        auto first = parser->tokenReader.m_cursor;
+         result.initializer = parser->ParseInitExpr();
++        result.initializerText = expressionText(parser, first);
+     }
+     return result;
+ }
+@@ -2942,6 +2976,7 @@ static void UnwrapDeclarator(
+     UnwrapDeclarator(parser, initDeclarator.declarator, ioInfo, allowOperatorName);
+     ioInfo->semantics = initDeclarator.semantics;
+     ioInfo->initializer = initDeclarator.initializer;
++    ioInfo->initializerText = initDeclarator.initializerText;
+ }
+ 
+ // Either a single declaration, or a group of them.
+@@ -3854,6 +3889,18 @@ static TypeSpec _parseTypeSpec(Parser* parser)
+     return typeSpec;
+ }
+ 
++// Token boundaries matter ("+ +" vs "++"). Locations and trivia do not.
++static void hashTokens(SHA1& hash, const Token* begin, const Token* end)
++{
++    for (auto token = begin; token < end; ++token)
++    {
++        auto spelling = token->getContent();
++        uint32_t length = uint32_t(spelling.getLength());
++        hash.update(&length, sizeof(length));
++        hash.update(spelling.begin(), length);
++    }
++}
++
+ /// Parse a declarator-based declaration, such as `int a = 1, b = a < 2;`.
+ ///
+ /// A single declaration is returned without being completed, and the caller
+@@ -3955,6 +4002,8 @@ static DeclBase* ParseDeclaratorDecl(
+     if (typeSpec.decl)
+         declGroupBuilder.beginGroup();
+ 
++    auto first = parser->tokenReader.m_cursor;
++    auto current = first;
+     InitDeclarator initDeclarator = parseInitDeclarator(parser, kDeclaratorParseOptions_None);
+ 
+     DeclaratorInfo declaratorInfo;
+@@ -4024,6 +4073,13 @@ static DeclBase* ParseDeclaratorDecl(
+         VarDeclBase* varDecl = CreateVarDeclForContext(parser->astBuilder, containerDecl);
+         CompleteVarDecl(parser, varDecl, declaratorInfo);
+ 
++        if (parser->declarationStart && !getParentFunc(containerDecl))
++        {
++            SHA1 hash;
++            hashTokens(hash, parser->declarationStart, first);
++            hashTokens(hash, current, parser->tokenReader.m_cursor);
++            varDecl->definitionDigest = hash.finalize().toString();
++        }
+         declGroupBuilder.addDecl(varDecl);
+ 
+         // end of the sequence?
+@@ -4065,6 +4121,7 @@ static DeclBase* ParseDeclaratorDecl(
+         // already completed each declarator, so only the first call here
+         // completes anything.
+         declGroupBuilder.beginGroup();
++        current = parser->tokenReader.m_cursor;
+         initDeclarator = parseInitDeclarator(parser, kDeclaratorParseOptions_None);
+     }
+ }
+@@ -5315,7 +5372,9 @@ static void parseModernVarDeclBaseCommon(Parser* parser, VarDeclBase* decl)
+ 
+     if (AdvanceIf(parser, TokenType::OpAssign))
+     {
++        auto first = parser->tokenReader.m_cursor;
+         decl->initExpr = parser->ParseInitExpr();
++        decl->defaultExpression = expressionText(parser, first);
+     }
+ }
+ 
+@@ -6391,6 +6450,7 @@ static DeclBase* ParseDeclWithModifiers(
+ 
+ static DeclBase* ParseDecl(Parser* parser, ContainerDecl* containerDecl)
+ {
++    auto begin = parser->tokenReader.m_cursor;
+     // If the decl to be parsed is a generic decl (e.g. a `func<T>(...)`), we need to
+     // to make sure any exprs in the modifiers will have the correct scope so that the
+     // generic parameters can be referenced.
+@@ -6406,7 +6466,29 @@ static DeclBase* ParseDecl(Parser* parser, ContainerDecl* containerDecl)
+     parser->currentScope = modifierScope;
+     Modifiers modifiers = ParseModifiers(parser);
+     parser->currentScope = oldScope;
+-    return ParseDeclWithModifiers(parser, containerDecl, modifiers, modifierScope);
++    auto saved = parser->declarationStart;
++    parser->declarationStart = begin;
++    auto result = ParseDeclWithModifiers(parser, containerDecl, modifiers, modifierScope);
++    parser->declarationStart = saved;
++    auto record = [&](Decl* decl)
++    {
++        if (!decl || as<NamespaceDecl>(decl) || decl->definitionDigest.getLength())
++            return;
++        SHA1 hash;
++        hashTokens(hash, begin, parser->tokenReader.m_cursor);
++        decl->definitionDigest = hash.finalize().toString();
++        if (auto generic = as<GenericDecl>(decl))
++            if (generic->inner)
++                generic->inner->definitionDigest = decl->definitionDigest;
++    };
++    if (auto group = as<DeclGroup>(result))
++    {
++        for (auto decl : group->decls)
++            record(decl);
++    }
++    else
++        record(as<Decl>(result));
++    return result;
+ }
+ 
+ static Decl* ParseSingleDecl(Parser* parser, ContainerDecl* containerDecl)
+@@ -6881,6 +6963,7 @@ Decl* Parser::ParseGLSLInterfaceBlock()
+ 
+ static EnumCaseDecl* parseEnumCaseDecl(Parser* parser)
+ {
++    auto begin = parser->tokenReader.m_cursor;
+     EnumCaseDecl* decl = parser->astBuilder->create<EnumCaseDecl>();
+     parser->FillPosition(decl);
+ 
+@@ -6890,7 +6973,9 @@ static EnumCaseDecl* parseEnumCaseDecl(Parser* parser)
+     {
+         decl->tagExpr = parser->ParseArgExpr();
+     }
+-
++    SHA1 hash;
++    hashTokens(hash, begin, parser->tokenReader.m_cursor);
++    decl->definitionDigest = hash.finalize().toString();
+     return decl;
+ }
+ 
+diff --git a/source/slang/slang-reflection-api.cpp b/source/slang/slang-reflection-api.cpp
+index 83ca377..a9fa2e1 100644
+--- a/source/slang/slang-reflection-api.cpp
++++ b/source/slang/slang-reflection-api.cpp
+@@ -4766,6 +4766,123 @@ SLANG_API SlangReflectionFunction* spReflectionFunction_getOverload(
+     return nullptr;
+ }
+ 
++#include "slang-declarations.h"
++#include "slang-doc-ast.h"
++#include "slang-mangle.h"
++#include "slang/ast/slang-ast-iterator.h"
++
++void slang::extractDocumentation(slang::DeclReflection* module)
++{
++    auto decl = (Slang::ModuleDecl*)module;
++    auto manager = getModule(decl)->getLinkage()->getSourceManager();
++    DiagnosticSink diagnostics(manager, nullptr);
++    ASTMarkup markup;
++    if (SLANG_SUCCEEDED(ASTMarkupUtil::extract(decl, manager, &diagnostics, &markup)))
++        markup.attachToAST();
++}
++
++static const char* parameterMode(ParamDecl* param)
++{
++    switch (getExplicitlyDeclaredParamPassingMode(param))
++    {
++    case ParamPassingMode::Out: return "out";
++    case ParamPassingMode::BorrowInOut: return "inout";
++    case ParamPassingMode::BorrowIn: return "borrow";
++    case ParamPassingMode::RefReadWrite: return "ref";
++    case ParamPassingMode::RefReadOnly: return "ref_readonly";
++    case ParamPassingMode::RefWriteOnly: return "ref_writeonly";
++    default: return "in";
++    }
++}
++
++const char* slang::additionalDeclKind(slang::DeclReflection* inDecl)
++{
++    auto decl = (Slang::Decl*)inDecl;
++    if (as<TypeDefDecl>(decl)) return "typeAlias";
++    if (as<EnumCaseDecl>(decl)) return "enumCase";
++    return nullptr;
++}
++
++void slang::conformanceKey(
++    slang::DeclReflection* owner,
++    slang::DeclReflection* base,
++    ISlangBlob** key)
++{
++    auto decl = (Slang::Decl*)owner;
++    auto builder = getModule(decl)->getLinkage()->getASTBuilder();
++    SLANG_AST_BUILDER_RAII(builder);
++    auto ext = as<ExtensionDecl>(decl);
++    auto sub = ext ? ext->targetType.type
++                   : DeclRefType::create(builder, decl->getDefaultDeclRef());
++    auto sup = ((InheritanceDecl*)base)->base.type;
++    if (sub && sup)
++        *key = StringUtil::createStringBlob(
++            getMangledNameForConformanceWitness(builder, sub, sup)).detach();
++}
++
++static bool isDefinition(Decl* decl)
++{
++    return decl && !getParentFunc(decl->parentDecl) &&
++           (as<FunctionDeclBase>(decl) || as<VarDecl>(decl) || as<AggTypeDecl>(decl) ||
++            as<GenericDecl>(decl) || as<TypeDefDecl>(decl) || as<EnumCaseDecl>(decl) ||
++            as<ExtensionDecl>(decl));
++}
++
++void slang::reflectDefinition(slang::DeclReflection* inDecl, slang::DeclarationSink& sink)
++{
++    auto decl = (Slang::Decl*)inDecl;
++    auto builder = getModule(decl)->getLinkage()->getASTBuilder();
++    SLANG_AST_BUILDER_RAII(builder);
++
++    if (decl->markup && decl->markup->m_markup.getLength())
++        sink.documentation(decl->markup->m_markup.getBuffer());
++    if (auto param = as<ParamDecl>(decl))
++        sink.parameter(parameterMode(param),
++                       param->defaultExpression.getLength() ? param->defaultExpression.getBuffer() : nullptr);
++    if (auto generic = as<GenericDecl>(decl))
++    {
++        for (auto member : generic->getDirectMemberDecls())
++        {
++            if (as<GenericTypeParamDeclBase>(member))
++                sink.genericParameter(getText(member->getName()).getBuffer(), nullptr);
++            if (auto value = as<GenericValueParamDecl>(member))
++                sink.genericParameter(getText(member->getName()).getBuffer(),
++                                      (slang::TypeReflection*)convert(value->type.type));
++            if (auto c = as<GenericTypeConstraintDecl>(member))
++                sink.constraint((slang::TypeReflection*)convert(c->sub.type),
++                                (slang::TypeReflection*)convert(c->sup.type),
++                                c->hasModifier<OptionalConstraintModifier>(),
++                                c->isEqualityConstraint, c->whereTokenLoc.isValid());
++        }
++    }
++
++    if (!isDefinition(decl) || decl->hasModifier<SynthesizedModifier>())
++        return;
++    sink.definition(getMangledName(builder, decl).getBuffer(), decl->definitionDigest.getBuffer());
++    auto reference = [&](Slang::Decl* target)
++    {
++        if (target != decl && isDefinition(target) && !isFromCoreModule(target) &&
++            !target->hasModifier<SynthesizedModifier>())
++            sink.reference(getMangledName(builder, target).getBuffer());
++    };
++    // Visit the enclosing generic signature as well as the checked inner declaration.
++    if (auto item = as<EnumCaseDecl>(decl))
++        reference(item->parentDecl);
++    auto root = decl;
++    if (auto generic = as<GenericDecl>(decl->parentDecl))
++        if (generic->inner == decl)
++            root = generic;
++    iterateAST(root, [](DeclBase* node) { return node != nullptr; }, [&](SyntaxNode* node)
++    {
++        if (auto expr = as<DeclRefExpr>(node))
++            if (expr->declRef)
++                reference(expr->declRef.getDecl());
++        if (auto child = as<Slang::Decl>(node))
++            if (child != root)
++                reference(child);
++    });
++}
++
+ // Abstract decl reflection
+ 
+ SLANG_API unsigned int spReflectionDecl_getChildrenCount(SlangReflectionDecl* parentDecl)
+diff --git a/source/slang/slang-session.cpp b/source/slang/slang-session.cpp
+index b4b8e6d..0afe420 100644
+--- a/source/slang/slang-session.cpp
++++ b/source/slang/slang-session.cpp
+@@ -2243,7 +2243,8 @@ Linkage::getDeclSourceLocation(slang::DeclReflection* inDecl, slang::SourceLocat
+ 
+     Decl* decl = (Decl*)inDecl;
+     SourceManager* sourceManager = getSourceManager();
+-    auto loc = as<ExtensionDecl>(decl) ? decl->loc : decl->getNameLoc();
++    auto loc = as<ExtensionDecl>(decl) || as<InheritanceDecl>(decl)
++                   ? decl->loc : decl->getNameLoc();
+     auto sourceView = sourceManager->findSourceViewRecursively(loc);
+     if (!sourceView)
+         return SLANG_E_NOT_FOUND;

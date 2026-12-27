@@ -423,21 +423,23 @@ impl Compiler {
                 self.cache_use = CacheUse::Skipped(DIAGNOSTICS);
             }
         }
-        let declarations = (!collected.declarations.is_empty()).then(|| {
-            let modules: Vec<&str> = collected
-                .declarations
-                .iter()
-                .map(|(path, text)| {
-                    let kept = || resolver.declarations(&crate::fs::module_key(path));
-                    if text.is_empty() {
-                        kept().unwrap_or_default()
-                    } else {
-                        text
-                    }
-                })
-                .collect();
-            format!("{{\"modules\":[{}]}}", modules.join(","))
-        });
+        let declarations = (!collected.declarations.is_empty())
+            .then(|| {
+                let modules: Vec<&str> = collected
+                    .declarations
+                    .iter()
+                    .map(|(path, text)| {
+                        let kept = || resolver.declarations(&crate::fs::module_key(path));
+                        if text.is_empty() {
+                            kept().unwrap_or_default()
+                        } else {
+                            text
+                        }
+                    })
+                    .collect();
+                crate::declarations::resolve(&format!("{{\"modules\":[{}]}}", modules.join(",")))
+            })
+            .transpose();
         self.trace = std::mem::take(&mut resolver.trace);
         if let Some(raw) = resolver.error {
             return Err(Error::Compile {
@@ -455,7 +457,7 @@ impl Compiler {
             if failed && result == sys::RS_OK {
                 return Err(Error::Compile {
                     diagnostics: Diagnostics::parse(collected.diagnostics),
-                    declarations,
+                    declarations: declarations.unwrap_or_default(),
                 });
             }
         }
@@ -482,7 +484,7 @@ impl Compiler {
                 self.trace.missing = resolver.trace.missing;
                 return Err(Error::Compile {
                     diagnostics,
-                    declarations,
+                    declarations: declarations.unwrap_or_default(),
                 });
             }
             sys::RS_INVALID => {
@@ -509,6 +511,7 @@ impl Compiler {
             }
         }
 
+        let declarations = declarations?;
         if let Some(index) = matched {
             self.cache.promote(index);
             self.cache_use = CacheUse::Hit;

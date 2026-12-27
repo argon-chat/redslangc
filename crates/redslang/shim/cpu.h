@@ -100,23 +100,39 @@ private:
         return false;
     }
 
-    bool plain(Layout* layout) {
-        if (!layout || !layout->getSize() || layout->getSize() >= SLANG_UNKNOWN_SIZE) return false;
+    const char* data_error(Layout* layout, std::string* path = nullptr) {
+        if (!layout) return "has no data layout";
         switch (layout->getKind()) {
         case Kind::Scalar:
         case Kind::Vector:
-            return true;
+            break;
         case Kind::Matrix:
-            return layout->getMatrixLayoutMode() == req_.matrix_layout;
+            if (layout->getMatrixLayoutMode() != req_.matrix_layout)
+                return "does not match the selected matrix layout";
+            break;
         case Kind::Array:
-            return plain(layout->getElementTypeLayout());
+            if (auto reason = data_error(layout->getElementTypeLayout(), path)) return reason;
+            break;
         case Kind::Struct:
-            for (unsigned i = 0; i < layout->getFieldCount(); ++i)
-                if (!plain(layout->getFieldByIndex(i)->getTypeLayout())) return false;
-            return true;
+            for (unsigned i = 0; i < layout->getFieldCount(); ++i) {
+                auto field = layout->getFieldByIndex(i);
+                size_t length = path ? path->size() : 0;
+                if (path && field->getName()) *path += std::string(".") + field->getName();
+                if (auto reason = data_error(field->getTypeLayout(), path)) return reason;
+                if (path) path->resize(length);
+            }
+            break;
+        case Kind::Resource:
+        case Kind::SamplerState:
+        case Kind::ConstantBuffer:
+        case Kind::ParameterBlock:
+            return "must be bound separately, resources cannot be nested in a data block";
         default:
-            return false;
+            return "is not a scalar, vector, matrix, array or plain struct";
         }
+        if (!layout->getSize() || layout->getSize() >= SLANG_UNKNOWN_SIZE)
+            return "has no fixed nonzero size";
+        return nullptr;
     }
 
     static unsigned texture_format(Type* type, SlangImageFormat format) {
@@ -152,7 +168,7 @@ private:
             switch (type->getResourceShape()) {
             case SLANG_STRUCTURED_BUFFER:
                 if (type->getSize() != 16) break;
-                if (!plain(type->getElementTypeLayout()))
+                if (data_error(type->getElementTypeLayout()))
                     return error(var, name + " requires fixed-size elements with the selected matrix layout");
                 abi_ += R"(,"kind":"structuredBuffer","stride":)" +
                     std::to_string(type->getElementTypeLayout()->getStride());
@@ -178,11 +194,17 @@ private:
             }
             return error(var, name + " is unsupported, use StructuredBuffer, ByteAddressBuffer or Texture2D");
         }
-        if (kind == Kind::ConstantBuffer && plain(type->getElementTypeLayout())) {
-            abi_ += R"(,"kind":"constantBuffer")";
+        if (kind == Kind::ConstantBuffer || kind == Kind::ParameterBlock) {
+            std::string path = p->getName();
+            if (type->getSize() != sizeof(void*))
+                return error(var, name + " requires a pointer-sized block binding");
+            if (auto reason = data_error(type->getElementTypeLayout(), &path))
+                return error(var, "`" + path + "` " + reason);
+            abi_ += kind == Kind::ParameterBlock ? R"(,"kind":"parameterBlock")"
+                                                : R"(,"kind":"constantBuffer")";
             return true;
         }
-        if (!plain(type))
+        if (data_error(type))
             return error(var, name + " requires plain fixed-size data with the selected matrix layout");
         abi_ += R"(,"kind":"value")";
         return true;
@@ -203,7 +225,8 @@ private:
             abi_ += R"(,"offset":)" + std::to_string(p->getOffset()) +
                 R"(,"size":)" + std::to_string(type->getSize());
             if (!parameter(p, name, checks)) return false;
-            resources |= type->getKind() == Kind::Resource || type->getKind() == Kind::ConstantBuffer;
+            resources |= type->getKind() == Kind::Resource || type->getKind() == Kind::ConstantBuffer ||
+                         type->getKind() == Kind::ParameterBlock;
             abi_ += '}';
             size_t next = p->getOffset() + type->getSize();
             if (next > end) end = next;

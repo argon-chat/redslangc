@@ -1,0 +1,50 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 14] Keep leading documentation and source defaults across macros
+
+Token zero is a valid documentation comment. Use the parser's surrounding
+delimiters for initializer spans, since expanded tokens can point at their
+macro definitions in the same file.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/source/compiler-core/slang-doc-extractor.cpp b/source/compiler-core/slang-doc-extractor.cpp
+index d2abf60..ba2d2d4 100644
+--- a/source/compiler-core/slang-doc-extractor.cpp
++++ b/source/compiler-core/slang-doc-extractor.cpp
+@@ -531,7 +531,7 @@ SlangResult DocMarkupExtractor::_findMarkup(
+ 
+     // The starting token index
+     Index startIndex = _findStartIndex(info, location);
+-    if (startIndex <= 0)
++    if (startIndex < 0 || startIndex >= toks.getCount())
+     {
+         return SLANG_E_NOT_FOUND;
+     }
+diff --git a/source/slang/parser/slang-parser.cpp b/source/slang/parser/slang-parser.cpp
+index e7bb1af..c2cf466 100644
+--- a/source/slang/parser/slang-parser.cpp
++++ b/source/slang/parser/slang-parser.cpp
+@@ -2868,14 +2868,16 @@ static String expressionText(Parser* parser, const Token* begin)
+     if (begin >= end)
+         return {};
+     auto manager = parser->sink->getSourceManager();
+-    auto view = manager->findSourceViewRecursively(begin->loc);
+-    auto last = end - 1;
+-    if (view && view == manager->findSourceViewRecursively(last->loc))
+-    {
+-        auto start = view->getRange().getOffset(begin->loc);
+-        auto stop = view->getRange().getOffset(last->loc) + last->getContentLength();
++    // Both callers consumed '=' immediately before begin. The delimiters
++    // enclose the original spelling even if the first token came from a macro.
++    auto equal = begin - 1;
++    auto view = manager->findSourceViewRecursively(equal->loc);
++    if (view && view == manager->findSourceViewRecursively(end->loc))
++    {
++        auto start = view->getRange().getOffset(equal->loc) + equal->getContentLength();
++        auto stop = view->getRange().getOffset(end->loc);
+         if (start < stop && stop <= view->getContent().getLength())
+-            return String(view->getContent().subString(start, stop - start));
++            return String(view->getContent().subString(start, stop - start).trim());
+     }
+     StringBuilder text;
+     for (auto token = begin; token != end; ++token)

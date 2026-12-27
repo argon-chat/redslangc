@@ -10,11 +10,13 @@ struct Definition {
     // A prototype and its definition share a linkage name.
     digests: BTreeSet<String>,
     references: BTreeSet<String>,
+    nominal_type: bool,
 }
 
 type Graph = BTreeMap<String, Definition>;
+type Extensions = BTreeMap<String, BTreeSet<String>>;
 
-fn index(list: &mut [Value], scope: &str, graph: &mut Graph) {
+fn index(list: &mut [Value], scope: &str, graph: &mut Graph, extensions: &mut Extensions) {
     for decl in list {
         let name = decl["name"].as_str().unwrap_or_default();
         let full = if scope.is_empty() || decl["kind"] == "extension" {
@@ -23,9 +25,17 @@ fn index(list: &mut [Value], scope: &str, graph: &mut Graph) {
             format!("{scope}.{name}")
         };
         decl["fullName"] = Value::from(full.as_str());
-        if let Some(id) = decl["id"].as_str() {
-            let node = graph.entry(id.to_owned()).or_default();
-            if let Some(Value::String(digest)) = decl.as_object_mut().unwrap().remove("digest") {
+        if let Some(id) = decl["id"].as_str().map(str::to_owned) {
+            let node = graph.entry(id.clone()).or_default();
+            node.nominal_type |= matches!(
+                decl["kind"].as_str(),
+                Some("struct" | "class" | "enum" | "interface")
+            );
+            let fields = decl.as_object_mut().unwrap();
+            if let Some(Value::String(target)) = fields.shift_remove("extensionTarget") {
+                extensions.entry(target).or_default().insert(id);
+            }
+            if let Some(Value::String(digest)) = fields.shift_remove("digest") {
                 node.digests.insert(digest);
             }
             if let Some(references) = decl["references"].as_array() {
@@ -42,10 +52,10 @@ fn index(list: &mut [Value], scope: &str, graph: &mut Graph) {
             // The first child of a generic is its inner definition. Remaining
             // children (e.g. value parameters) live inside the generic's scope.
             if generic && !children.is_empty() {
-                index(&mut children[..1], scope, graph);
-                index(&mut children[1..], &full, graph);
+                index(&mut children[..1], scope, graph, extensions);
+                index(&mut children[1..], &full, graph, extensions);
             } else {
-                index(children, &full, graph);
+                index(children, &full, graph, extensions);
             }
         }
     }
@@ -144,17 +154,29 @@ pub(crate) fn resolve(json: &str) -> Result<String, crate::Error> {
     })?;
     let modules = output["modules"].as_array_mut().unwrap();
     let mut graph = Graph::new();
+    let mut extensions = Extensions::new();
     for module in &mut *modules {
         index(
             module["declarations"].as_array_mut().unwrap(),
             "",
             &mut graph,
+            &mut extensions,
         );
     }
     // Compiler-generated helpers and built-ins have no user declaration.
     let ids: BTreeSet<_> = graph.keys().cloned().collect();
-    for node in graph.values_mut() {
+    for (id, node) in &mut graph {
         node.references.retain(|id| ids.contains(id));
+        // A generic call may dispatch through an inferred witness, without a
+        // DeclRefExpr for the selected method. Include all loaded extensions
+        // of its receiver, even when the receiver came from the module cache.
+        if node.nominal_type {
+            for target in [id.as_str(), ""] {
+                if let Some(items) = extensions.get(target) {
+                    node.references.extend(items.iter().cloned());
+                }
+            }
+        }
     }
     let hashes = fingerprints(&graph);
     for module in modules {

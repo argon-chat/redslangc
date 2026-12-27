@@ -319,16 +319,19 @@ a build that reads a shader's own declarations without parsing Slang:
    "children": [{"kind": "variable", "name": "id", "type": "vector<uint,3>", ...}]}]}]}
 ```
 
-A declaration's `kind` is `struct`, `interface`, `extension`, `func`, `variable`, `namespace`,
-`generic`, `enum`, `enumCase`, `typeAlias` or `module`. Each declaration has its effective `visibility` (`public`,
+A declaration's `kind` is `struct`, `class`, `interface`, `extension`, `func`, `property`,
+`subscript`, `variable`, `namespace`, `generic`, `enum`, `enumCase`, `typeAlias` or `module`.
+Each declaration has its effective `visibility` (`public`,
 `internal` or `private`), including language and module defaults. An extension's `name`
 is the full name of the type it extends. Structs and extensions list the fully qualified
 interfaces declared on them in `conformances`, including an empty array when there are none.
 For example, `extension orbit.Circle : orbit.ITag {}` has `"name": "orbit.Circle"` and
 `"conformances": ["orbit.ITag"]` in the module declaring the extension. A generic declaration
-keeps its `generic` kind and includes the inner function, struct, interface or extension in
-`children`. Its `genericParameters` list names each type and value parameter, with the type of
-each value. Each type constraint in `constraints` has `sub`, `sup`, `relation` (`:` or `==`),
+keeps its `generic` kind and places its inner declaration first in `children`.
+For an interface method `X` with a body, Slang can also expose a generated generic
+`X$defaultImpl` alongside `X`. A generic's `genericParameters` list names each type and
+value parameter, with the type of each value. Each type constraint in `constraints`
+has `sub`, `sup`, `relation` (`:` or `==`),
 `where` and `optional`. The latter two distinguish inline bounds, `where` and `where optional`.
 
 `fullName` includes enclosing namespaces and types. `documentation`, when present, comes from
@@ -340,15 +343,25 @@ Macro expansions can give expanded text. A parameter attribute such as `[Default
 appears separately in `userAttribs`.
 
 Definitions have an opaque `id` based on Slang's linkage name. Use it to distinguish overloads.
+Extensions of the same type with the same list of interfaces in one module can share an
+`id`. Their digests and dependencies are combined for fingerprinting.
 `references` lists direct IDs in the loaded declarations, including member definitions of
-containers. `fingerprint` hashes the definition and its reachable graph, including cycles,
+containers. To cover implicit dispatch through conformances, a type conservatively references
+all its loaded extensions. Extensions of a bare type parameter can affect every nominal type.
+`fingerprint` hashes the definition and its reachable graph, including cycles,
 imports, signatures, default arguments and bodies. It uses preprocessed tokens and resolved
 references, so moving a declaration or editing comments and whitespace leaves it unchanged
-unless preprocessing changes. Cache keys should include the compiler version. This is a
-source dependency graph, before specialization and backend optimization.
+unless preprocessing or linkage changes.
+
+The graph describes source before specialization and backend optimization. For binary
+`.slang-module` inputs only IDs and available references contribute. Source token digests
+are unavailable. Cache keys for compiled code must separately include the compiler
+version, target, compiler options, entry-point binding layout and the contents of binary
+modules. The fingerprint does not encode those inputs.
 
 Repeating a conformance of the same type to the same interface produces error 56118 and a
 note at the other declaration, even across imports and without `--declarations`.
+Generic extensions are left to Slang because witness names omit their constraints.
 
 `file`, `line` and `column` point at the declaration; a module lists those of the files it
 `__include`s among its own. `userAttribs` are the user-defined attributes, with

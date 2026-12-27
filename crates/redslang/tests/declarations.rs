@@ -38,6 +38,20 @@ fn first_token_documentation_and_source_defaults_survive_preprocessing() {
 }
 
 #[test]
+fn macro_delimiters_use_the_expanded_default() {
+    let source = r#"
+        #define INIT = 3.0
+        #define ARG(x) float value = x
+        float adjust(float x INIT, ARG(4.0 + 2.0)) { return x * value; }
+    "#;
+    let result = declarations(&mut Compiler::new().unwrap(), source, "", "1");
+    let list = &named(&result["modules"], "probe")["declarations"];
+    let args = &named(list, "adjust")["children"];
+    assert_eq!(args[0]["defaultExpression"], "3.0");
+    assert_eq!(args[1]["defaultExpression"], "4.0 + 2.0");
+}
+
+#[test]
 fn callable_metadata_and_generic_signatures() {
     let source = r#"
         [__AttributeUsage(_AttributeTargets.Param)] struct DefaultAttribute { float n; };
@@ -192,6 +206,183 @@ fn cyclic_enum_dependencies_include_external_constants() {
 }
 
 #[test]
+fn inferred_witness_depends_on_the_extension_and_generic_body() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = r#"
+        interface IValue { float eval(); }
+        struct Sample {};
+        extension Sample : IValue { float eval() { return 1.0; } }
+        float apply<T : IValue>(T item) { return item.eval(); }
+        float read(Sample item) { return apply(item); }
+    "#;
+    let mut run = |text: &str| {
+        let output = declarations(&mut compiler, text, "", "1");
+        let list = &named(&output["modules"], "probe")["declarations"];
+        assert!(
+            named(list, "Sample")["references"]
+                .as_array()
+                .unwrap()
+                .contains(&list[2]["id"])
+        );
+        let caller = named(list, "read");
+        assert!(caller["fingerprint"].is_string());
+        caller["fingerprint"].clone()
+    };
+    let original = run(source);
+    for edit in [
+        source.replace("1.0", "2.0"),
+        source.replace("item.eval()", "item.eval() + 1.0"),
+    ] {
+        assert_ne!(original, run(&edit));
+    }
+}
+
+#[test]
+fn imported_extension_changes_invalidate_users_of_a_cached_type() {
+    let mut compiler = Compiler::new().unwrap();
+    let mut run = |value| {
+        let source = format!(
+            r#"
+            import types;
+            import impls;
+            float apply<T : IValue>(T item) {{ return item.eval(); }}
+            float read(Sample item) {{ return apply(item); }}
+            {ENTRY}
+        "#
+        );
+        let types =
+            "module types; public interface IValue { float eval(); } public struct Sample {};";
+        let implementation = format!(
+            r#"
+            module impls;
+            import types;
+            public extension Sample : IValue {{
+                public float eval() {{ return {value}.0; }}
+            }}
+        "#
+        );
+        let request = Request::new("probe.slang", source)
+            .module("types", types)
+            .module("impls", implementation)
+            .target(Target::Wgsl)
+            .declarations(true);
+        let output = compiler.compile_cached(&request).unwrap();
+        let result: Value = serde_json::from_str(&output.declarations.unwrap()).unwrap();
+        let module = |name| &named(&result["modules"], name)["declarations"];
+        let sample = named(module("types"), "Sample");
+        let extension = named(module("impls"), "Sample");
+        assert!(
+            sample["references"]
+                .as_array()
+                .unwrap()
+                .contains(&extension["id"])
+        );
+        let read = named(module("probe"), "read");
+        (read["fingerprint"].clone(), compiler.cache_use())
+    };
+    let original = run(1).0;
+    assert_eq!(run(1), (original.clone(), redslang::CacheUse::Hit));
+    assert_ne!(original, run(2).0);
+}
+
+#[test]
+fn extension_properties_and_subscripts_are_definitions() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = r#"
+        struct Sample {};
+        extension Sample {
+            property float value { get { return 1.0; } }
+            __subscript(int i) -> float { get { return 2.0 + i; } }
+        }
+        float read(Sample item) { return item.value + item[0]; }
+    "#;
+    let mut run = |text: &str| {
+        let output = declarations(&mut compiler, text, "", "1");
+        let list = &named(&output["modules"], "probe")["declarations"];
+        let members = &list[1]["children"];
+        let caller = named(list, "read");
+        for (index, kind) in ["property", "subscript"].iter().enumerate() {
+            let member = &members[index];
+            assert_eq!(member["kind"], *kind);
+            assert!(member["fingerprint"].is_string());
+            assert!(
+                caller["references"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&member["id"])
+            );
+        }
+        (caller["fingerprint"].clone(), members.clone())
+    };
+    let (original, members) = run(source);
+    for (index, value) in ["1.0", "2.0"].iter().enumerate() {
+        let (changed, edited) = run(&source.replace(value, "3.0"));
+        assert_ne!(original, changed);
+        assert_ne!(members[index]["fingerprint"], edited[index]["fingerprint"]);
+    }
+}
+
+#[test]
+fn users_depend_on_struct_and_class_methods() {
+    let mut compiler = Compiler::new().unwrap();
+    for kind in ["struct", "class"] {
+        let mut run = |value| {
+            let source = format!(
+                "{kind} Box {{ float getValue() {{ return {value}.0; }} }};
+                float read(Box x) {{ return x.getValue(); }}"
+            );
+            let output = declarations(&mut compiler, &source, "", "1");
+            let list = &named(&output["modules"], "probe")["declarations"];
+            let ty = named(list, "Box");
+            assert_eq!(ty["kind"], kind);
+            let method = named(&ty["children"], "getValue");
+            let read = named(list, "read");
+            assert!(
+                read["references"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&method["id"])
+            );
+            read["fingerprint"].clone()
+        };
+        assert_ne!(run(1), run(2));
+    }
+}
+
+#[test]
+fn mutual_recursion_propagates_through_multiple_callers() {
+    let mut compiler = Compiler::new().unwrap();
+    let mut run = |value| {
+        let source = format!(
+            r#"
+            int odd(int n) {{ return n > 0 ? even(n - 1) : 0; }}
+            int even(int n) {{ return n > 0 ? odd(n - 1) : {value}; }}
+            int first(int n) {{ return odd(n); }}
+            int second(int n) {{ return first(n); }}
+            int read(int n) {{ return second(n); }}
+        "#
+        );
+        let output = declarations(&mut compiler, &source, "", "1");
+        let list = &named(&output["modules"], "probe")["declarations"];
+        assert_eq!(
+            named(list, "even")["references"],
+            json!([named(list, "odd")["id"]])
+        );
+        assert_eq!(
+            named(list, "odd")["references"],
+            json!([named(list, "even")["id"]])
+        );
+        ["even", "odd", "first", "second", "read"]
+            .map(|name| named(list, name)["fingerprint"].clone())
+    };
+    let original = run(1);
+    assert_eq!(original, run(1));
+    for (before, after) in original.into_iter().zip(run(2)) {
+        assert_ne!(before, after);
+    }
+}
+
+#[test]
 fn conformance_in_a_cached_module_keeps_its_location() {
     let mut compiler = Compiler::new().unwrap();
     let request = |extra: &str| {
@@ -221,6 +412,40 @@ fn conformance_in_a_cached_module_keeps_its_location() {
             "{diagnostics:?}"
         );
     }
+}
+
+#[test]
+fn distinct_conditional_conformances_compile() {
+    let mut compiler = Compiler::new().unwrap();
+    for pair in [
+        "extension<T : IA> T : IFoo {} extension<T : IB> T : IFoo {}",
+        "struct Vec<T> {}; extension<T> Vec<T> : IFoo where T : IA {}
+        extension<T> Vec<T> : IFoo where T : IB {}",
+    ] {
+        let source =
+            format!("interface IA {{}} interface IB {{}} interface IFoo {{}} {pair}\n{ENTRY}");
+        let request = Request::new("conditional.slang", source).target(Target::Wgsl);
+        compiler.compile(&request).unwrap();
+        compiler.compile(&request.declarations(true)).unwrap();
+    }
+}
+
+#[test]
+fn declaration_decoding_cannot_mask_a_compilation_error() {
+    // Nesting declaration objects and child arrays exceeds the JSON depth limit.
+    let nested = format!(
+        "{}struct Empty {{}};{}",
+        "namespace N {".repeat(66),
+        "}".repeat(66)
+    );
+    let source = format!("interface I {{}} struct A : I {{}}; extension A : I {{}} {nested}");
+    let request = Request::new("deep.slang", source)
+        .target(Target::Wgsl)
+        .declarations(true);
+    let Err(Error::Compile { diagnostics, .. }) = Compiler::new().unwrap().compile(&request) else {
+        panic!()
+    };
+    assert!(diagnostics.items.iter().any(|d| d.code == Some(56118)));
 }
 
 #[test]

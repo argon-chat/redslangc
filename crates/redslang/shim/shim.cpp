@@ -355,7 +355,7 @@ private:
         out_ += ",\"conformances\":[";
         bool first = true;
         for (auto child : decl->getChildren()) {
-            if (child->getKind() != slang::DeclReflection::Kind::Inheritance) continue;
+            if (!child || child->getKind() != slang::DeclReflection::Kind::Inheritance) continue;
             auto base = child->getType();
             if (!base || base->getKind() != slang::TypeReflection::Kind::Interface) continue;
             if (!first) out_ += ',';
@@ -383,6 +383,11 @@ private:
     void reference(const char* id) override {
         if (!references_.empty()) references_ += ',';
         json_string(references_, id);
+    }
+
+    void extensionTarget(const char* id) override {
+        out_ += R"(,"extensionTarget":)";
+        json_string(out_, id);
     }
 
     void documentation(const char* text) override {
@@ -519,6 +524,7 @@ bool check_conformances(slang::ISession* session, const Sink& sink) {
             continue;
         }
         for (auto child : owner->getChildren()) {
+            if (!child) continue;
             if (child->getKind() != K::Inheritance) {
                 if (child->getChildrenCount() || child->getKind() == K::Generic)
                     work.push_back(child);

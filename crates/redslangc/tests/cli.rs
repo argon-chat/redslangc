@@ -1145,6 +1145,37 @@ fn cold_and_warm(child: &mut std::process::Child, input: &Value) -> Value {
 }
 
 #[test]
+fn server_joins_cached_and_fresh_definition_graphs() {
+    use serde_json::json;
+    let mut child = server();
+    let mut input = json!({
+        "source":"import tones;\nfloat evaluate(float x = 2.0) { return adjust(x); }",
+        "import":{"tones":"module tones;\n/// Apply gain.\npublic float adjust(float x){return 3*x;}"},
+        "declarations":true,
+        "target":["wgsl"]
+    });
+    let mut compile = |input: &Value| {
+        let response = cold_and_warm(&mut child, input);
+        assert_eq!(response["ok"], true, "{response}");
+        let modules = response["declarations"]["modules"].as_array().unwrap();
+        let find =
+            |name| modules.iter().find(|m| m["name"] == name).unwrap()["declarations"][0].clone();
+        let eval = find("shader");
+        let adjust = find("tones");
+        assert_eq!(eval["references"], json!([adjust["id"]]));
+        assert!(adjust["documentation"].is_string());
+        assert_eq!(eval["returnType"]["fullName"], "float");
+        assert_eq!(eval["children"][0]["defaultExpression"], "2.0");
+        eval["fingerprint"].clone()
+    };
+    let original = compile(&input);
+    input["import"]["tones"] =
+        "module tones;\n/// Apply gain.\npublic float adjust(float x){return 4*x;}".into();
+    assert_ne!(original, compile(&input));
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
 fn cached_imports_track_transitive_files_options_and_diagnostics() {
     use serde_json::json;
     let mut child = server();

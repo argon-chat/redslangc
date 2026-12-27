@@ -25,6 +25,7 @@
 #[cfg(feature = "codegen")]
 pub mod codegen;
 mod compiler;
+mod declarations;
 mod diagnostics;
 pub mod dxc;
 mod error;

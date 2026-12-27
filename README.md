@@ -320,13 +320,35 @@ a build that reads a shader's own declarations without parsing Slang:
 ```
 
 A declaration's `kind` is `struct`, `interface`, `extension`, `func`, `variable`, `namespace`,
-`generic`, `enum` or `module`. Each declaration has its effective `visibility` (`public`,
+`generic`, `enum`, `enumCase`, `typeAlias` or `module`. Each declaration has its effective `visibility` (`public`,
 `internal` or `private`), including language and module defaults. An extension's `name`
 is the full name of the type it extends. Structs and extensions list the fully qualified
 interfaces declared on them in `conformances`, including an empty array when there are none.
 For example, `extension orbit.Circle : orbit.ITag {}` has `"name": "orbit.Circle"` and
 `"conformances": ["orbit.ITag"]` in the module declaring the extension. A generic declaration
-keeps its `generic` kind and includes the inner struct, interface or extension in `children`.
+keeps its `generic` kind and includes the inner function, struct, interface or extension in
+`children`. Its `genericParameters` list names each type and value parameter, with the type of
+each value. Each type constraint in `constraints` has `sub`, `sup`, `relation` (`:` or `==`),
+`where` and `optional`. The latter two distinguish inline bounds, `where` and `where optional`.
+
+`fullName` includes enclosing namespaces and types. `documentation`, when present, comes from
+Slang's documentation comments. Functions and methods have a `returnType` with `name` and
+`fullName`, the same shape as a variable's `typeInfo`. Parameters include `direction` (`in`,
+`out`, `inout`, `ref`, `ref_readonly`, `ref_writeonly` or `borrow`) and `hasDefault`. For an
+explicit default, `defaultExpression` is the expression text from the parsed token span.
+Macro expansions can give expanded text. A parameter attribute such as `[Default(4)]`
+appears separately in `userAttribs`.
+
+Definitions have an opaque `id` based on Slang's linkage name. Use it to distinguish overloads.
+`references` lists direct IDs in the loaded declarations, including member definitions of
+containers. `fingerprint` hashes the definition and its reachable graph, including cycles,
+imports, signatures, default arguments and bodies. It uses preprocessed tokens and resolved
+references, so moving a declaration or editing comments and whitespace leaves it unchanged
+unless preprocessing changes. Cache keys should include the compiler version. This is a
+source dependency graph, before specialization and backend optimization.
+
+Repeating a conformance of the same type to the same interface produces error 56118 and a
+note at the other declaration, even across imports and without `--declarations`.
 
 `file`, `line` and `column` point at the declaration; a module lists those of the files it
 `__include`s among its own. `userAttribs` are the user-defined attributes, with
@@ -477,12 +499,13 @@ int32_t scale_128(float *values) {
 | --- | --- |
 | `value` | Inline scalar, vector, matrix, fixed array or plain struct |
 | `constantBuffer` | Pointer to the constants, including for `cbuffer` |
+| `parameterBlock` | Pointer to the plain fixed-size data in `ParameterBlock<T>`. Nested resources are unsupported. |
 | `structuredBuffer` | Inline `Buffer`, count in elements of the reflected byte `stride` |
 | `byteAddressBuffer` | Inline `Buffer`, count in bytes, a multiple of four |
 | `texture2D` | Pointer to a `Texture` descriptor with the reflected `format` |
 
 Use the corresponding Slang `parameters[].type` (or `entryPoints[].parameters[].type`)
-for data layouts. Follow `elementType` for constant buffers and `resultType` for structured
+for data layouts. Follow `elementType` for constant buffers and parameter blocks, and `resultType` for structured
 buffers. Struct `fields[].binding` gives byte offsets and sizes. Arrays have `uniformStride`.
 The uniform entry in `sizes` gives each type's size and alignment. The `cpp.range`,
 `cpp.buffer` and `cpp.texture` objects give the ABI sizes and field offsets in bytes.

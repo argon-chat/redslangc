@@ -809,7 +809,7 @@ fn declarations_distinguish_direct_conformances_and_extension_owners() {
 }
 
 #[test]
-fn duplicate_extension_conformances_are_visible_in_both_imports() {
+fn duplicate_extension_conformances_report_both_imports() {
     let source = r#"import first; import second;
         [shader("compute")][numthreads(1,1,1)] void main() {}"#;
     let mut request = Request::new("main.slang", source)
@@ -825,10 +825,24 @@ fn duplicate_extension_conformances_are_visible_in_both_imports() {
             format!("module {name}; import common; extension game.A : game.ITag {{}}"),
         );
     }
-    let output = Compiler::new().unwrap().compile(&request).unwrap();
-    let json: Value = serde_json::from_str(output.declarations.as_deref().unwrap()).unwrap();
+    let Err(Error::Compile {
+        diagnostics,
+        declarations,
+    }) = Compiler::new().unwrap().compile(&request)
+    else {
+        panic!("duplicate conformance was accepted");
+    };
+    assert!(diagnostics.items.iter().any(|d| d.code == Some(56118)));
+    let json: Value = serde_json::from_str(declarations.as_deref().unwrap()).unwrap();
     let modules = json["modules"].as_array().unwrap();
     for name in ["first", "second"] {
+        let path = format!("{name}.slang");
+        assert!(
+            diagnostics
+                .items
+                .iter()
+                .any(|d| d.file.as_ref() == Some(&path) && d.line == Some(1) && d.column.is_some())
+        );
         let owner = modules.iter().find(|m| m["name"] == name).unwrap();
         let extension = &owner["declarations"][0];
         assert_eq!(extension["kind"], "extension");

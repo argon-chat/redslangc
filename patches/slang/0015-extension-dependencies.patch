@@ -1,0 +1,135 @@
+From: redslangc <redslangc@users.noreply.github.com>
+Subject: [PATCH 15] Reflect extension targets, class and accessor dependencies
+
+Expose the nominal target of each extension for dispatch dependencies.
+Keep conditional conformances out of the unconditional witness check and
+mark expanded tokens so defaults never span unrelated source ranges.
+
+Applied to Slang v2026.23.1.
+
+diff --git a/include/slang-declarations.h b/include/slang-declarations.h
+index 142be6a..1204c8a 100644
+--- a/include/slang-declarations.h
++++ b/include/slang-declarations.h
+@@ -8,6 +8,7 @@ struct DeclarationSink
+ {
+     virtual void definition(const char* id, const char* digest) = 0;
+     virtual void reference(const char* id) = 0;
++    virtual void extensionTarget(const char* id) = 0;
+     virtual void documentation(const char* text) = 0;
+     virtual void parameter(const char* direction, const char* expression) = 0;
+     virtual void genericParameter(const char* name, TypeReflection* valueType) = 0;
+diff --git a/source/compiler-core/slang-token.h b/source/compiler-core/slang-token.h
+index cce2c35..c8393c8 100644
+--- a/source/compiler-core/slang-token.h
++++ b/source/compiler-core/slang-token.h
+@@ -28,6 +28,7 @@ struct TokenFlag
+         AfterWhitespace = 1 << 1,
+         ScrubbingNeeded = 1 << 2,
+         Name = 1 << 3, ///< Determines if 'name' is set or 'chars' in the charsNameUnion
++        FromMacro = 1 << 4,
+     };
+ };
+ 
+diff --git a/source/slang/ast/slang-ast-iterator.h b/source/slang/ast/slang-ast-iterator.h
+index 0828a07..af4ec14 100644
+--- a/source/slang/ast/slang-ast-iterator.h
++++ b/source/slang/ast/slang-ast-iterator.h
+@@ -578,6 +578,10 @@ void ASTIterator<CallbackFunc, FilterFunc>::visitDecl(DeclBase* decl)
+     {
+         visitExpr(propertyDecl->type.exp);
+     }
++    else if (auto subscript = as<SubscriptDecl>(decl))
++    {
++        visitExpr(subscript->returnType.exp);
++    }
+     else if (auto varDecl = as<VarDeclBase>(decl))
+     {
+         visitExpr(varDecl->type.exp);
+diff --git a/source/slang/parser/slang-parser.cpp b/source/slang/parser/slang-parser.cpp
+index c2cf466..503265b 100644
+--- a/source/slang/parser/slang-parser.cpp
++++ b/source/slang/parser/slang-parser.cpp
+@@ -2872,7 +2872,9 @@ static String expressionText(Parser* parser, const Token* begin)
+     // enclose the original spelling even if the first token came from a macro.
+     auto equal = begin - 1;
+     auto view = manager->findSourceViewRecursively(equal->loc);
+-    if (view && view == manager->findSourceViewRecursively(end->loc))
++    // Delimiters in a macro body may point into a #define in the same file.
++    if (!((equal->flags | end->flags) & TokenFlag::FromMacro) &&
++        view && view == manager->findSourceViewRecursively(end->loc))
+     {
+         auto start = view->getRange().getOffset(equal->loc) + equal->getContentLength();
+         auto stop = view->getRange().getOffset(end->loc);
+diff --git a/source/slang/preprocessor/slang-preprocessor.cpp b/source/slang/preprocessor/slang-preprocessor.cpp
+index cae0fab..aa302c2 100644
+--- a/source/slang/preprocessor/slang-preprocessor.cpp
++++ b/source/slang/preprocessor/slang-preprocessor.cpp
+@@ -695,6 +695,7 @@ struct MacroInvocation : InputStream
+     virtual Token readToken() SLANG_OVERRIDE
+     {
+         Token result = m_lookaheadToken;
++        result.flags |= TokenFlag::FromMacro;
+         m_lookaheadToken = _readTokenImpl();
+         return result;
+     }
+diff --git a/source/slang/slang-reflection-api.cpp b/source/slang/slang-reflection-api.cpp
+index a9fa2e1..c8134a4 100644
+--- a/source/slang/slang-reflection-api.cpp
++++ b/source/slang/slang-reflection-api.cpp
+@@ -4800,6 +4800,9 @@ const char* slang::additionalDeclKind(slang::DeclReflection* inDecl)
+     auto decl = (Slang::Decl*)inDecl;
+     if (as<TypeDefDecl>(decl)) return "typeAlias";
+     if (as<EnumCaseDecl>(decl)) return "enumCase";
++    if (as<ClassDecl>(decl)) return "class";
++    if (as<PropertyDecl>(decl)) return "property";
++    if (as<SubscriptDecl>(decl)) return "subscript";
+     return nullptr;
+ }
+ 
+@@ -4812,6 +4815,10 @@ void slang::conformanceKey(
+     auto builder = getModule(decl)->getLinkage()->getASTBuilder();
+     SLANG_AST_BUILDER_RAII(builder);
+     auto ext = as<ExtensionDecl>(decl);
++    // The witness name omits generic bounds. Leave conditional conformances
++    // to Slang rather than rejecting distinct sets of constraints.
++    if (ext && as<GenericDecl>(ext->parentDecl))
++        return;
+     auto sub = ext ? ext->targetType.type
+                    : DeclRefType::create(builder, decl->getDefaultDeclRef());
+     auto sup = ((InheritanceDecl*)base)->base.type;
+@@ -4825,7 +4832,7 @@ static bool isDefinition(Decl* decl)
+     return decl && !getParentFunc(decl->parentDecl) &&
+            (as<FunctionDeclBase>(decl) || as<VarDecl>(decl) || as<AggTypeDecl>(decl) ||
+             as<GenericDecl>(decl) || as<TypeDefDecl>(decl) || as<EnumCaseDecl>(decl) ||
+-            as<ExtensionDecl>(decl));
++            as<ExtensionDecl>(decl) || as<PropertyDecl>(decl) || as<SubscriptDecl>(decl));
+ }
+ 
+ void slang::reflectDefinition(slang::DeclReflection* inDecl, slang::DeclarationSink& sink)
+@@ -4859,6 +4866,16 @@ void slang::reflectDefinition(slang::DeclReflection* inDecl, slang::DeclarationS
+     if (!isDefinition(decl) || decl->hasModifier<SynthesizedModifier>())
+         return;
+     sink.definition(getMangledName(builder, decl).getBuffer(), decl->definitionDigest.getBuffer());
++    if (auto ext = as<ExtensionDecl>(decl))
++    {
++        auto type = as<DeclRefType>(ext->targetType.type);
++        auto target = type ? type->getDeclRef().getDecl() : nullptr;
++        // An extension of a generic parameter may apply to any concrete type.
++        if (target && as<AggTypeDecl>(target))
++            sink.extensionTarget(getMangledName(builder, target).getBuffer());
++        else
++            sink.extensionTarget("");
++    }
+     auto reference = [&](Slang::Decl* target)
+     {
+         if (target != decl && isDefinition(target) && !isFromCoreModule(target) &&
+@@ -4868,6 +4885,8 @@ void slang::reflectDefinition(slang::DeclReflection* inDecl, slang::DeclarationS
+     // Visit the enclosing generic signature as well as the checked inner declaration.
+     if (auto item = as<EnumCaseDecl>(decl))
+         reference(item->parentDecl);
++    if (auto accessor = as<AccessorDecl>(decl))
++        reference(accessor->parentDecl);
+     auto root = decl;
+     if (auto generic = as<GenericDecl>(decl->parentDecl))
+         if (generic->inner == decl)

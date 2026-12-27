@@ -297,6 +297,62 @@ fn math_and_disjoint_group_ranges() {
 }
 
 #[test]
+fn parameter_block_rejects_nested_resources_at_the_binding() {
+    let source = r#"struct Table { StructuredBuffer<float> values; };
+struct Settings { float gain; Table table; };
+ParameterBlock<Settings> settings;
+[shader("compute")][numthreads(1,1,1)] void main() {}"#;
+    let request = Request::new("table.slang", source).target(Target::Cpp);
+    let Err(Error::Compile { diagnostics, .. }) = Compiler::new().unwrap().compile(&request) else {
+        panic!()
+    };
+    assert!(
+        diagnostics
+            .items
+            .iter()
+            .any(|d| d.severity == Severity::Error
+                && d.file.as_deref() == Some("table.slang")
+                && d.line == Some(3)
+                && d.column.is_some())
+    );
+}
+
+#[test]
+fn parameter_block_holds_a_pointer_to_plain_data() {
+    let source = r#"
+        struct Transform { float multiplier; float offset; };
+        ParameterBlock<Transform> transform;
+        RWStructuredBuffer<float> output;
+        [shader("compute")][numthreads(1,1,1)]
+        void apply() { output[0] = output[0] * transform.multiplier + transform.offset; }
+    "#;
+    let request = || Request::new("transform.slang", source);
+    let layout = reflection(&compile(request().target(Target::Wgsl)));
+    let params = &layout["cpp"]["globals"]["parameters"];
+    assert_eq!(params[0]["kind"], "parameterBlock");
+    assert_eq!(params[0]["size"], 8);
+    assert_eq!(params[1]["offset"], 8);
+    run("block", request(), |functions| {
+        #[repr(C)]
+        struct Globals {
+            transform: *const [f32; 2],
+            output: Buffer<f32>,
+        }
+        let mut output = [4.0];
+        let globals = Globals {
+            transform: &[3.0, -2.0],
+            output: Buffer::new(&mut output),
+        };
+        let range = [0, 0, 0, 1, 1, 1];
+        // SAFETY: the reflected pointer and descriptor are live for the single invocation.
+        let status =
+            unsafe { functions[0](range.as_ptr(), (&raw const globals).cast(), ptr::null()) };
+        assert_eq!(status, 0);
+        assert_eq!(output, [10.0]);
+    });
+}
+
+#[test]
 fn concurrent_ranges_match_one_dispatch() {
     let shader = r#"
         RWStructuredBuffer<uint> dst;

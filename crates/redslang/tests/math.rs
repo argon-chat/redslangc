@@ -8,6 +8,9 @@ use redslang::{Compiler, Request, Target};
 
 #[path = "support/adapter.rs"]
 mod adapter;
+#[cfg(windows)]
+#[path = "math/fxc.rs"]
+mod fxc;
 #[path = "math/gpu.rs"]
 mod gpu;
 

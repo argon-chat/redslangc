@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix FXC error X8000 when `default.math`'s `atan2` or `fast_atan2` receives
+  a negated argument, including through WGSL and HLSL.
+
 ## 0.12.0 (2027-01-01)
 
 - `import default.math;` loads an embedded Slang module with `asin`, `acos`, `atan`,

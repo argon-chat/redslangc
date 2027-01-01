@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 (2027-01-01)
 
 - `import default.math;` loads an embedded Slang module with `asin`, `acos`, `atan`,
   `atan2` and their `fast_*` variants for scalars and vectors of `half`, `float`

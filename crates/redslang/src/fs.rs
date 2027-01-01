@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use crate::{DebugInfo, Diagnostic, Diagnostics, Request, Target};
 
 // A final, virtual search root keeps caller files (including -I) ahead of the library
-// without making unrelated imports search the working directory.
-pub(crate) const STANDARD_ROOT: &str = "@redslang";
+// without making unrelated imports search the working directory. Its name must not be that of
+// a directory a caller may have: Windows forbids the brackets, and nobody uses them elsewhere.
+pub(crate) const STANDARD_ROOT: &str = "<redslang>";
 
 fn standard_file(key: &str) -> Option<(&str, &'static [u8])> {
     let name = key.strip_prefix(STANDARD_ROOT)?.strip_prefix('/')?;
@@ -783,6 +784,18 @@ mod tests {
         assert_eq!(normalize("/x/./y"), "/x/y");
         assert_eq!(normalize("../up.slang"), "../up.slang");
         assert_eq!(normalize("a//b"), "a/b");
+    }
+
+    #[test]
+    fn standard_files_answer_only_under_the_virtual_root() {
+        let mut r = Resolver::new(&[]);
+        assert!(
+            r.read(&format!("{STANDARD_ROOT}/default/math.slang"))
+                .is_some()
+        );
+        assert!(r.read("default/math.slang").is_none());
+        assert!(r.read("@redslang/default/math.slang").is_none());
+        assert_eq!(r.trace.probed.len(), 2);
     }
 
     #[test]

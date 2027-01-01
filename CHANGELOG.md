@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.1 (2027-01-01)
 
 - Fix FXC error X8000 when `default.math`'s `atan2` or `fast_atan2` receives
   a negated argument, including through WGSL and HLSL.

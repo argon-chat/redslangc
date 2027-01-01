@@ -867,6 +867,31 @@ fn request(child: &mut std::process::Child, value: &Value) -> Value {
 }
 
 #[test]
+fn standard_math_from_stdin_request_and_server() {
+    let source = r#"import default.math;
+        [shader("fragment")] float4 main(float4 x : SV_Position) : SV_Target {
+            return fast_asin(x) + atan2(x, x.yxwz);
+        }"#;
+    let input = serde_json::json!({"source":source,"target":["wgsl"]});
+    let cli = json(&run_with_stdin(&["-t", "wgsl"], source));
+    let piped = json(&run_with_stdin(&["--request", "-"], &input.to_string()));
+    let mut child = server();
+    let first = request(&mut child, &input);
+    let second = request(&mut child, &input);
+    for output in [&cli, &piped, &first, &second] {
+        assert_eq!(output["ok"], true, "{output}");
+        assert_eq!(
+            output["dependencies"],
+            serde_json::json!([{"name":"default/math.slang","path":null}])
+        );
+        assert_eq!(output["wgsl"], cli["wgsl"]);
+    }
+    assert_eq!(first["cache"]["state"], "miss");
+    assert_eq!(second["cache"]["state"], "hit");
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
 fn serve_isolates_requests_and_recovers_from_bad_frames() {
     let mut child = server();
     let source = format!("// 🍀 {{}}\n{SHADER}");

@@ -162,6 +162,159 @@ Files added with `module` or `file` take precedence over a file with the same re
 any directory Slang searches, and are named by that path in `#line` directives and diagnostics;
 everything else is read from disk through the search paths.
 
+## Standard math
+
+```slang
+import default.math;
+
+float arc = 2 * asin(min(length(a - b) * 0.5, 1));
+half3 lobe = fast_acos(h);
+```
+
+In the importing file the four ordinary names take precedence over Slang's intrinsics.
+Without the import the intrinsics keep their usual meaning. All eight functions take
+`half`, `float` or `double` scalars and vectors, component by component. Use the same
+type and width for both arguments of `atan2(y, x)`. Angles are in radians.
+The compiler serves `default/math.slang` from memory (null dependency path) after
+caller modules and search paths. It participates in the usual import cache.
+
+The ordinary functions reduce the argument, evaluate an odd polynomial and
+restore the quadrant. The half-angle formula for `acos` avoids cancellation near
+1. For double square roots the module refines a float seed with two Newton
+steps, including on DXBC and DXIL. The polynomial length and unrolled vector
+width are compile-time choices. The scalar extensions and helpers are internal.
+
+The `fast_*` functions allow fused multiply-add. `fast_asin` multiplies x by a
+polynomial in √(1 − |x|) whose value at 1 is exactly 1. `fast_acos` multiplies
+that square root by a polynomial in |x| and reflects the result for negative x.
+Both use a single approximation across the interval. `fast_atan` and `fast_atan2`
+use a shorter polynomial on the same reduced interval as the ordinary functions.
+Both versions of `asin` and `atan` have exact zero and unit slope at the origin.
+
+| Input | Result (also for `fast_*`) |
+|---|---|
+| `asin(-1), asin(0), asin(1)` | −π/2, 0, π/2 |
+| `acos(-1), acos(0), acos(1)` | π, π/2, 0 |
+| `asin`, `acos` outside [−1, 1], including infinities | NaN |
+| `atan(0), atan(±1), atan(±∞)` | 0, approximately ±π/4, ±π/2 |
+| `atan2(0, x)` | π for x < 0, otherwise 0, including the origin |
+| `atan2(y, 0)` for y ≠ 0 | ±π/2 with the sign of y |
+| `atan2` with one infinite argument | limiting angle on that axis, with the sign of y |
+| `atan2(±∞, +∞), atan2(±∞, −∞)` | approximately ±π/4, ±3π/4 |
+| Any NaN argument | NaN |
+
+Both signs of zero select the same quadrant. These rules assume IEEE arithmetic
+with NaNs and infinities. Fast math, flushing subnormals and targets that only
+specify finite inputs can change exceptional results.
+
+### Accuracy and cost
+
+Largest observed absolute error in radians on the `cpp` target, with one input
+that attains it. Each cell gives **error / test limit** followed by the argument
+or the pair (y, x). Errors are rounded for display. The reference is the host's
+binary64 math library, so the double column measures agreement with that library.
+
+| Function | half | float | double |
+|---|---|---|---|
+| `asin` | 1.2111e−3 / 2e−3 (0.853515625) | 1.6569e−7 / 2e−7 (0.8713120818138123) | 2.2204e−16 / 6e−16 (−0.96875) |
+| `acos` | 2.5117e−3 / 3e−3 (−0.51171875) | 3.0077e−7 / 4e−7 (−0.5365759134292603) | 8.8818e−16 / 1e−15 (−0.5108642578125) |
+| `atan` | 1.3048e−3 / 2e−3 (1.66015625) | 1.6226e−7 / 2e−7 (1.8196109533309937) | 2.2204e−16 / 5e−16 (−1.0365683917499684) |
+| `atan2` | 2.3959e−3 / 3e−3 (−0.640625, −0.734375) | 2.6852e−7 / 4e−7 (−1, −1.0911391973495483) | 4.4409e−16 / 1e−15 (−0.984375, −1) |
+| `fast_asin` | 1.1179e−3 / 3e−3 (0.9267578125) | 4.1278e−6 / 4.2e−6 (0.9992606043815613) | 1.1435e−8 / 1.2e−8 (−0.200164794921875) |
+| `fast_acos` | 2.5053e−3 / 4e−3 (−0.484619140625) | 1.0748e−5 / 1.1e−5 (−0.7898265719413757) | 4.0869e−10 / 4.2e−10 (0.99395751953125) |
+| `fast_atan` | 1.2206e−3 / 2e−3 (3.34765625) | 6.2732e−5 / 6.4e−5 (0.8421522974967957) | 9.1618e−10 / 1e−9 (−0.76519775390625) |
+| `fast_atan2` | 2.4591e−3 / 3e−3 (−0.859375, −0.8828125) | 6.2872e−5 / 6.4e−5 (1, −0.842498779296875) | 9.1618e−10 / 1e−9 (1, 0.76519775390625) |
+
+The unary columns for half and float cover every bit pattern. The regular grid
+includes all half inputs, 65,537 points on [−1, 1] and their nonzero reciprocals
+for float and double, a 257 × 257 square for `atan2`, reduction boundaries and
+exceptional values. Grid maxima are samples, not exhaustive bounds.
+
+For the ordinary functions HLSL uses `precise` for the polynomial, including
+the DXBC and DXIL paths. SPIR-V uses `NoContraction` where Slang emits it.
+The fast variants leave contraction enabled. C++ tests disable contraction.
+For Metal use strict math. WGSL permits fusion and reassociation. Square root
+and division can round differently across devices. The guarantees are numerical,
+with no promise of identical bits. The shader target still has to support each
+type used. In particular WGSL lacks double and the default D3D profiles widen
+half arithmetic to float.
+
+On a GeForce RTX 3070 Ti the largest differences from C++ on the regular grid
+were as follows. The test allows 4 ULP in the result type, rounding widened
+half results to binary16 first. It compares NaNs by classification. For HLSL
+the module keeps double constants in registers to avoid incorrect packed
+DXBC literals observed on DX12. This adds instructions for double.
+
+| Target | half (ordinary / fast) | float (ordinary / fast) | double (ordinary / fast) |
+|---|---:|---:|---:|
+| DXBC (FXC) | 1 / 1 | 2 / 3 | 0 / 2 |
+| DXIL (DXC) | 1 / 1 | 2 / 3 | 0 / 2 |
+| SPIR-V (Vulkan) | 2 / 2 | 2 / 3 | 0 / 2 |
+
+The tests compile generated C++17 with `clang++` or `zig c++` at `-O3`.
+The full binary32 sweep splits the bit range among four workers. The optional GPU
+test needs Vulkan with shader passthrough and both f16 and f64, plus DX12
+and DXC on Windows. Set `WGPU_ADAPTER_NAME` to a device name substring to
+choose an adapter.
+
+```sh
+cargo test --locked -p redslang --test math -- --nocapture
+cargo test --locked -p redslang --release --test math exhaustive_float -- --ignored --nocapture
+cargo test --locked -p redslang --features codegen --test math gpu_grid -- --ignored --nocapture
+```
+
+DXBC instruction counts from `fxc /dumpbin` (`ps_5_1`, excluding
+declarations and `ret`). Each cell lists **built-in / ordinary / fast**.
+The pixel shader reads `float2 p : TEXCOORD0` and returns the scalar result
+for `p.x` or `(p.y, p.x)` in all four channels. The direct `dxbc` target keeps
+separate multiply and add instructions for the ordinary functions. The WGSL
+route through `redslang::codegen` with shader model 5.1 loses `precise` and
+FXC can fuse both variants.
+
+| Function and input | Direct DXBC | WGSL → HLSL → FXC |
+|---|---:|---:|
+| `asin(float)` | 11 / 22 / 10 | 11 / 17 / 10 |
+| `acos(float)` | 10 / 24 / 10 | 10 / 19 / 10 |
+| `atan(float)` | 17 / 30 / 16 | 17 / 21 / 16 |
+| `atan2(float, float)` | 23 / 33 / 19 | 23 / 24 / 19 |
+| `asin(half)` | 11 / 16 / 8 | 11 / 14 / 8 |
+| `acos(half)` | 10 / 18 / 9 | 10 / 16 / 9 |
+| `atan(half)` | 17 / 20 / 15 | 17 / 16 / 15 |
+| `atan2(half, half)` | 23 / 23 / 18 | 23 / 19 / 18 |
+| `asin(double)` | 11 / 88 / 67 | — |
+| `acos(double)` | 10 / 89 / 68 | — |
+| `atan(double)` | 17 / 111 / 75 | — |
+| `atan2(double, double)` | 23 / 104 / 71 | — |
+
+For half and double the shader converts p to that type and converts the
+result back to float. The half WGSL path enables `SHADER_FLOAT16`. For
+double, FXC emits single-precision arithmetic for the built-ins in this
+shader. Both module variants keep double arithmetic, so even the fast
+version costs more than that lower-precision baseline. WGSL has no double.
+
+### Import cost
+
+Median compilation time in milliseconds on Windows x86-64, building one
+fragment shader to WGSL in Release. Each cell gives **without / with**
+`import default.math;`. The input x is a `float4`. The first row isolates
+the cost of the import without calling a math function.
+
+| Return value | Cold imports (`compile`) | Warm imports (`compile_cached`) |
+|---|---:|---:|
+| `x` | 1.47 / 25.00 | 1.41 / 4.06 |
+| `asin(x)` | 8.66 / 37.65 | 8.04 / 16.22 |
+
+The test reuses one compiler, excluding global session startup, and takes
+31 samples after one warm-up per case. Each call creates a new Slang session.
+A cold import parses and checks the whole module, including all three scalar
+extensions, even if the shader uses none of them. A cache hit loads checked
+IR and validates dependencies. The main shader still needs specialization
+and code generation. Without the import there is no IR to cache.
+
+```sh
+cargo test --locked -p redslang --release --test math import_cost -- --ignored --nocapture
+```
+
 ## Backend code
 
 `redslang::codegen` (cargo feature `codegen`, which `redslangc` turns on) turns WGSL into the code

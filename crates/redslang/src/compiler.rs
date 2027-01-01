@@ -789,6 +789,7 @@ impl Strings {
         if !request.files.is_empty() {
             search_paths.push(CString::default());
         }
+        search_paths.push(CString::new(crate::fs::STANDARD_ROOT).unwrap());
         Ok(Strings {
             source_name: c("source name", &request.source_name)?,
             module_name: c("module name", &request.effective_module_name())?,

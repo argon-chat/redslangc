@@ -1,11 +1,23 @@
 //! What Slang reads when it resolves `import` and `#include`: in-memory files first, the real
-//! disk otherwise (through `std::fs`, which handles non-ASCII paths on every platform).
+//! disk (through `std::fs`, which handles non-ASCII paths on every platform), then the standard library.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 
 use crate::{DebugInfo, Diagnostic, Diagnostics, Request, Target};
+
+// A final, virtual search root keeps caller files (including -I) ahead of the library
+// without making unrelated imports search the working directory.
+pub(crate) const STANDARD_ROOT: &str = "@redslang";
+
+fn standard_file(key: &str) -> Option<(&str, &'static [u8])> {
+    let name = key.strip_prefix(STANDARD_ROOT)?.strip_prefix('/')?;
+    match name {
+        "default/math.slang" => Some((name, include_bytes!("default/math.slang"))),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Trace {
@@ -182,7 +194,9 @@ impl ModuleCache {
         for (_, bytes) in &mut options.files {
             bytes.clear();
         }
-        Ok(self.hash.hash_one(options))
+        Ok(self
+            .hash
+            .hash_one((env!("CARGO_PKG_VERSION"), crate::slang_version(), options)))
     }
 
     pub fn lookup<'a>(&'a self, key: u64, resolver: &mut Resolver<'a>) {
@@ -373,8 +387,8 @@ impl Resolver<'_> {
     /// The bytes at `path`; valid until the next call.
     ///
     /// Slang asks for `<dir>/<name>` once per directory it searches: the importer's directory,
-    /// each search path, and last the empty search path the compiler adds for in-memory files.
-    /// A file stored as `<name>` answers only that last request, so Slang names it `<name>`, and
+    /// each search path, the empty root for in-memory files and finally the standard library.
+    /// A file stored as `<name>` answers only the empty root, so Slang names it `<name>`, and
     /// hides `<name>` in every other directory.
     pub(crate) fn read(&mut self, path: &str) -> Option<&[u8]> {
         let key = normalize(path);
@@ -383,6 +397,8 @@ impl Resolver<'_> {
             if let Some(source) = key.strip_suffix("-module") {
                 if self.files.contains_key(source) {
                     self.trace.dependencies.insert((source.to_owned(), None));
+                } else if let Some((name, _)) = standard_file(source) {
+                    self.trace.dependencies.insert((name.to_owned(), None));
                 }
             }
             self.served.insert(key);
@@ -391,8 +407,15 @@ impl Resolver<'_> {
         let bytes = if let Some(bytes) = self.files.get(&key) {
             self.trace.dependencies.insert((key.clone(), None));
             bytes
+        } else if let Some((name, bytes)) = standard_file(&key) {
+            self.trace.dependencies.insert((name.to_owned(), None));
+            bytes
         } else {
-            if self.shadows(&key) {
+            if key
+                .split_once('/')
+                .is_some_and(|(root, _)| root == STANDARD_ROOT)
+                || self.shadows(&key)
+            {
                 return None;
             }
             let absolute = std::path::absolute(path).ok()?;

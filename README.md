@@ -275,15 +275,15 @@ FXC can fuse both variants.
 |---|---:|---:|
 | `asin(float)` | 11 / 22 / 10 | 11 / 17 / 10 |
 | `acos(float)` | 10 / 24 / 10 | 10 / 19 / 10 |
-| `atan(float)` | 17 / 30 / 16 | 17 / 21 / 16 |
+| `atan(float)` | 17 / 27 / 13 | 17 / 18 / 13 |
 | `atan2(float, float)` | 23 / 33 / 19 | 23 / 24 / 19 |
 | `asin(half)` | 11 / 16 / 8 | 11 / 14 / 8 |
 | `acos(half)` | 10 / 18 / 9 | 10 / 16 / 9 |
-| `atan(half)` | 17 / 20 / 15 | 17 / 16 / 15 |
+| `atan(half)` | 17 / 17 / 12 | 17 / 13 / 12 |
 | `atan2(half, half)` | 23 / 23 / 18 | 23 / 19 / 18 |
 | `asin(double)` | 11 / 88 / 67 | — |
 | `acos(double)` | 10 / 89 / 68 | — |
-| `atan(double)` | 17 / 111 / 75 | — |
+| `atan(double)` | 17 / 95 / 60 | — |
 | `atan2(double, double)` | 23 / 104 / 71 | — |
 
 For half and double the shader converts p to that type and converts the

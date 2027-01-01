@@ -269,22 +269,41 @@ T circular<T : __BuiltinFloatingPointType, let Cosine : bool>(T x)
     return select(x < T(0), -result, result);
 }
 
+T reducedAtan<T : __BuiltinFloatingPointType, let Fast : bool>(T ratio, bool swap)
+    where T : IDefaultMath
+{
+    T t = ratio * ratio;
+    T p = T.atanPolynomial<Fast>(t);
+    T angle = Fast ? ratio * t * p + ratio : horner(ratio * t, p, ratio);
+    T halfPi = T.arcConstant(T.arcHalfPi(), ratio);
+    return select(swap, halfPi - angle, angle);
+}
+
+T unaryAtan<T : __BuiltinFloatingPointType, let Fast : bool>(T x)
+    where T : IDefaultMath
+{
+    T a = abs(x);
+    T one = T.arcConstant(T(1), x);
+    bool swap = a > one;
+    T angle = reducedAtan<T, Fast>(select(swap, one / a, a), swap);
+    return select(x < T(0), -angle, angle);
+}
+
 T polar<T : __BuiltinFloatingPointType, let Fast : bool>(T y, T x)
     where T : IDefaultMath
 {
     T a = abs(y);
     T b = abs(x);
     bool swap = a > b;
+    // One vector select keeps FXC from emitting swapc with a negated source.
+    // Selecting magnitudes here can turn into min/max and lose a NaN on DX12.
+    vector<T, 2> pair = select(swap, vector<T, 2>(x, y), vector<T, 2>(y, x));
     // Equal magnitudes include two infinities. Choose zero at the origin.
     T ratio = select(a == b, select(a == T(0), T(0), T.arcConstant(T(1), a + b)),
-                     abs(select(swap, x, y) / select(swap, y, x)));
-    T t = ratio * ratio;
-    T p = T.atanPolynomial<Fast>(t);
-    T angle = Fast ? ratio * t * p + ratio : horner(ratio * t, p, ratio);
-    T halfPi = T.arcConstant(T.arcHalfPi(), ratio);
-    T two = T.arcConstant(T(2), ratio);
-    angle = select(swap, halfPi - angle, angle);
-    angle = select(x < T(0), two * halfPi - angle, angle);
+                     abs(pair.x / pair.y));
+    T angle = reducedAtan<T, Fast>(ratio, swap);
+    T pi = T.arcConstant(T(2), ratio) * T.arcConstant(T.arcHalfPi(), ratio);
+    angle = select(x < T(0), pi - angle, angle);
     return select(y < T(0), -angle, angle);
 }
 
@@ -323,7 +342,7 @@ public vector<T, N> acos<T : __BuiltinFloatingPointType, let N : int>(vector<T, 
 [OverloadRank(10)]
 public T atan<T : __BuiltinFloatingPointType>(T x) where T : IDefaultMath
 {
-    return polar<T, false>(x, T.arcConstant(T(1), x));
+    return unaryAtan<T, false>(x);
 }
 
 [OverloadRank(10)]
@@ -397,7 +416,7 @@ public vector<T, N> fast_acos<T : __BuiltinFloatingPointType, let N : int>(vecto
 
 public T fast_atan<T : __BuiltinFloatingPointType>(T x) where T : IDefaultMath
 {
-    return polar<T, true>(x, T.arcConstant(T(1), x));
+    return unaryAtan<T, true>(x);
 }
 
 public vector<T, N> fast_atan<T : __BuiltinFloatingPointType, let N : int>(vector<T, N> x)

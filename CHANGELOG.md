@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `import default.math;` loads an embedded Slang module with `asin`, `acos`, `atan`,
+  `atan2` and their `fast_*` variants for scalars and vectors of `half`, `float`
+  and `double`. The fast variants allow fused multiply-add and preserve small
+  angles at zero. Caller modules take precedence. The import cache
+  tracks the module and reports it as an in-memory dependency.
+
 ## 0.11.0 (2026-12-28)
 
 ### Breaking changes

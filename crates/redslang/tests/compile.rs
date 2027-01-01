@@ -26,6 +26,81 @@ fn validate_wgsl(code: &str) {
 }
 
 #[test]
+fn fast_math_allows_contraction_and_keeps_scalar_helpers_internal() {
+    let mut compiler = Compiler::new().unwrap();
+    let source = r#"module client;
+        import default.math;
+        [shader("fragment")] float4 fs(float2 p : TEXCOORD0) : SV_Target {
+            return float4(fast_asin(p.x), fast_acos(p.x), fast_atan(p.x), fast_atan2(p.y,p.x));
+        }"#;
+    let request = |text: &str| Request::new("client.slang", text).target(Target::Hlsl);
+    for (shader, precise) in [
+        (source.to_owned(), false),
+        (source.replace("fast_", ""), true),
+    ] {
+        let out = compiler.compile(&request(&shader)).unwrap();
+        let hlsl = out.get(Target::Hlsl).unwrap().text().unwrap();
+        assert_eq!(hlsl.contains("precise "), precise, "{hlsl}");
+    }
+    let private = source.replace("fast_asin(p.x)", "float.arcHalfPi()");
+    assert!(matches!(
+        compiler.compile(&request(&private)),
+        Err(Error::Compile { .. })
+    ));
+}
+
+#[test]
+fn standard_math_is_opt_in_and_shadowed_by_caller_modules() {
+    use redslang::CacheUse;
+
+    let mut compiler = Compiler::new().unwrap();
+    let shader = r#"[shader("fragment")] float4 main(float4 p : SV_Position) : SV_Target {
+        return asin(p) + acos(p) + atan(p) + atan2(p, p.yxwz);
+    }"#;
+    let plain = Request::new("effects/main.slang", shader).target(Target::Wgsl);
+    let code = |out: redslang::Output| out.targets[0].text().unwrap().to_owned();
+    let native = code(compiler.compile(&plain).unwrap());
+    let dir = std::env::temp_dir().join(format!("redslang-override-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("default")).unwrap();
+    let imported = Request::new(
+        "effects/main.slang",
+        format!("import default.math;\n{shader}"),
+    )
+    .search_path(&dir)
+    .warnings_as_errors(true)
+    .target(Target::Wgsl);
+    let standard = code(compiler.compile_cached(&imported).unwrap());
+    assert_eq!(compiler.cache_use(), CacheUse::Miss);
+    validate_wgsl(&standard);
+    for name in ["asin(", "acos(", "atan(", "atan2("] {
+        assert!(native.contains(name));
+        assert!(!standard.contains(name));
+    }
+    let cached = code(compiler.compile_cached(&imported).unwrap());
+    assert_eq!(compiler.cache_use(), CacheUse::Hit);
+    assert_eq!(standard, cached);
+    assert_eq!(
+        compiler.dependencies().collect::<Vec<_>>(),
+        [("default/math.slang", None)]
+    );
+    let replacement = r#"module "default/math";"#;
+    let file = dir.join("default/math.slang");
+    std::fs::write(&file, replacement).unwrap();
+    let disk = code(compiler.compile_cached(&imported).unwrap());
+    assert!(disk.contains("asin("));
+    assert_eq!(
+        compiler.dependencies().next().unwrap().1,
+        Some(file.as_path())
+    );
+    let supplied = imported.clone().module("default.math", replacement);
+    assert_eq!(code(compiler.compile_cached(&supplied).unwrap()), disk);
+    assert_eq!(compiler.dependencies().next().unwrap().1, None);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(code(compiler.compile_cached(&imported).unwrap()), standard);
+    assert_eq!(code(compiler.compile(&plain).unwrap()), native);
+}
+
+#[test]
 fn reports_the_pinned_version() {
     assert_eq!(slang_version().split('+').next(), Some("2026.23.1"));
 }

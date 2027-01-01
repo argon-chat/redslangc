@@ -9,6 +9,9 @@ use std::sync::{Mutex, OnceLock};
 
 use redslang::codegen::{self as cg, Backend, BlobKey, NoBlobReason, Shader};
 
+#[path = "support/adapter.rs"]
+mod adapter;
+
 const SCENE: &str = include_str!("fixtures/codegen/scene.wgsl");
 const COMPUTE: &str = include_str!("fixtures/codegen/compute.wgsl");
 const FEATURES: &str = include_str!("fixtures/codegen/features.wgsl");
@@ -101,7 +104,7 @@ fn gpu_at(
 }
 
 fn device(instance: &wgpu::Instance, backends: wgpu::Backends, name: &str) -> Option<Gpu> {
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some(adapter) = adapter::select(instance, backends) else {
         return skip(name, &format!("no {backends:?} adapter"));
     };
     eprintln!("{backends:?} adapter: {}", adapter.get_info().name);
